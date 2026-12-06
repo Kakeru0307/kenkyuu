@@ -14,13 +14,13 @@ from util.midi_to_patch import (
     MidiPatch,
     TICKS_PER_BAR,
     constrain_guitar_from_input_onsets,
-    decode_chord_peak_pianoroll,
+    decode_lead_onset_peak_pianoroll,
     denormalize_pianoroll_inference,
     filter_pitch_range_chw,
     midi_to_patches,
     normalize_pianoroll,
 )
-from model import CVAEUNet, FiLMCVAEUNet, build_cvae, build_unet
+from model import DUR_HEAD_MAX_TICKS, CVAEUNet, FiLMCVAEUNet, build_cvae, build_unet
 from util.patch_to_midi import patches_to_music, save_music
 from util.skeleton import PAIR_MODES, make_input_tonal
 from util.density_cond import midi_tempo_bpm
@@ -112,25 +112,33 @@ def model_in_channels(model: torch.nn.Module, default: int = 11) -> int:
 def load_model(checkpoint_path: Path, device: torch.device) -> torch.nn.Module:
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     state = checkpoint["model_state_dict"]
+    genre_dim = int(checkpoint.get("genre_dim", 0) or 0)
     if checkpoint.get("model_type") == "cvae_film":
         model = build_cvae(
             in_channels=int(checkpoint.get("in_channels", 11)),
             out_channels=int(checkpoint.get("out_channels", 11)),
             latent_dim=int(checkpoint.get("latent_dim", 16)),
             use_film=True,
+            genre_dim=genre_dim,
         )
     elif checkpoint.get("model_type") in ("cvae", "cvae_drum"):
         model = build_cvae(
             in_channels=int(checkpoint.get("in_channels", 11)),
             out_channels=int(checkpoint.get("out_channels", 11)),
             latent_dim=int(checkpoint.get("latent_dim", 16)),
+            genre_dim=genre_dim,
         )
     else:
         inferred = _infer_in_channels(state)
         in_ch = int(checkpoint.get("in_channels", inferred or 11))
         out_ch = int(checkpoint.get("out_channels", 11))
         model = build_unet(in_channels=in_ch, out_channels=out_ch)
-    model.load_state_dict(state)
+    # vel/onset/dur head 等は新規追加のため、旧 ckpt は missing になりうる
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    if unexpected:
+        print(f"警告: 未使用キー {len(unexpected)} 個: {checkpoint_path.name}")
+    if missing:
+        print(f"警告: 欠落キー {len(missing)} 個（初期値のまま）: {checkpoint_path.name}")
     model.to(device)
     model.eval()
     role = checkpoint.get("role")
@@ -150,12 +158,27 @@ def _append_bpm_cond(tensor: torch.Tensor, bpm: float) -> torch.Tensor:
 
 
 def _append_beat_cond(tensor: torch.Tensor, beat_type: str) -> torch.Tensor:
-    """(B,12,H,W) → (B,24,H,W)。beat_type one-hot 定数マップを連結。"""
+    """旧 12箱 beat one-hot（in=24 ckpt 互換）。現行 kit24 は _append_time_feel_cond。"""
     from makeData.drum import beat_type_to_id, make_beat_onehot_map
 
     b, _, h, w = tensor.shape
     beat_id = beat_type_to_id(beat_type)
     onehot = make_beat_onehot_map(beat_id, height=h, width=w)
+    cond = torch.from_numpy(onehot).to(device=tensor.device, dtype=tensor.dtype)
+    cond = cond.unsqueeze(0).expand(b, -1, -1, -1)
+    return torch.cat([tensor, cond], dim=1)
+
+
+def _append_time_feel_cond(tensor: torch.Tensor, beat_type: str) -> torch.Tensor:
+    """(B,12,H,W) → (B,16,H,W)。time_feel 4値 one-hot。
+
+    song_form の旧 BEAT_TYPES 名も legacy map で 4値へ落とす。
+    """
+    from util.time_feel_from_midi import make_time_feel_onehot_map, time_feel_to_id
+
+    b, _, h, w = tensor.shape
+    feel_id = time_feel_to_id(beat_type)
+    onehot = make_time_feel_onehot_map(feel_id, height=h, width=w)
     cond = torch.from_numpy(onehot).to(device=tensor.device, dtype=tensor.dtype)
     cond = cond.unsqueeze(0).expand(b, -1, -1, -1)
     return torch.cat([tensor, cond], dim=1)
@@ -255,12 +278,12 @@ def predict_patches(
     seed: int | None = None,
     temperature: float = 1.0,
     bpm: float = 120.0,
-    chord_peak_decode: bool = False,
-    peak_min_distance: int = 2,
-    release_gap_ticks: int = 1,
     blocked_power_onsets: set[int] | frozenset[int] | None = None,
     section_role: str | None = None,
     stroke_groove: str | None = None,
+    lead_onset_peak: bool = False,
+    dur_vel_model: torch.nn.Module | None = None,
+    genre: torch.Tensor | None = None,
 ) -> list[MidiPatch]:
     if guitar_only and bass_only:
         raise ValueError("guitar_only と bass_only は同時に True にできません")
@@ -268,9 +291,16 @@ def predict_patches(
     is_cvae = isinstance(model, (CVAEUNet, FiLMCVAEUNet))
     if is_cvae and seed is not None:
         torch.manual_seed(seed)
+    # genre: (genre_dim,) or (1, genre_dim)。genre_proj 無しモデルは無視される
+    genre_b: torch.Tensor | None = None
+    if genre is not None:
+        genre_b = genre.to(device=device, dtype=torch.float32)
+        if genre_b.dim() == 1:
+            genre_b = genre_b.unsqueeze(0)
 
     role = getattr(model, "role", None)
     in_ch = model_in_channels(model)
+    use_onset_peak = bool(lead_onset_peak) and guitar_only and hasattr(model, "onset_head")
 
     def _append_role_conds(tensor: torch.Tensor, *, patch_bar_index: int) -> torch.Tensor:
         if in_ch < 12:
@@ -309,12 +339,57 @@ def predict_patches(
             tensor = torch.from_numpy(normalize_pianoroll(model_input)).unsqueeze(0).to(device)
             if is_cvae:
                 tensor = _append_role_conds(tensor, patch_bar_index=patch.bar_index)
-                output = model.sample(tensor, temperature=temperature)
+                sample_kw = {"temperature": temperature}
+                if genre_b is not None and isinstance(model, FiLMCVAEUNet):
+                    sample_kw["genre"] = genre_b
+                output_t = model.sample(tensor, **sample_kw)
             else:
                 if tensor.shape[1] == 11:
                     tensor = _append_role_conds(tensor, patch_bar_index=patch.bar_index)
-                output = model(tensor)
-            output = output.squeeze(0).cpu().numpy()
+                output_t = model(tensor)
+
+            # 強弱・長さ・発音: soft 出力 → 各 (T,P) 0..1。無ければ None。
+            vel_map: np.ndarray | None = None
+            dur_map: np.ndarray | None = None
+            onset_map: np.ndarray | None = None
+            if hasattr(model, "vel_head"):
+                vel_t = model.vel_head(output_t)
+                vel_map = vel_t.squeeze(0).squeeze(0).detach().cpu().numpy()
+            if hasattr(model, "dur_head"):
+                dur_t = model.dur_head(output_t)
+                dur_map = dur_t.squeeze(0).squeeze(0).detach().cpu().numpy()
+            if use_onset_peak:
+                onset_t = model.onset_head(output_t)
+                onset_map = onset_t.squeeze(0).squeeze(0).detach().cpu().numpy()
+
+            # 長さ・大きさ専用 ckpt があるときは、同じ seed で取り直して上書き
+            if dur_vel_model is not None and is_cvae:
+                if seed is not None:
+                    torch.manual_seed(seed)
+                dv_kw = {"temperature": temperature}
+                if genre_b is not None and isinstance(dur_vel_model, FiLMCVAEUNet):
+                    dv_kw["genre"] = genre_b
+                dv_out = dur_vel_model.sample(tensor, **dv_kw)
+                if hasattr(dur_vel_model, "vel_head"):
+                    vel_map = (
+                        dur_vel_model.vel_head(dv_out)
+                        .squeeze(0)
+                        .squeeze(0)
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+                if hasattr(dur_vel_model, "dur_head"):
+                    dur_map = (
+                        dur_vel_model.dur_head(dv_out)
+                        .squeeze(0)
+                        .squeeze(0)
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+
+            output = output_t.squeeze(0).cpu().numpy()
 
             if guitar_only:
                 masked = np.zeros_like(output)
@@ -328,18 +403,17 @@ def predict_patches(
             if guitar_only and input_mode == "onset_to_full":
                 output_chw = postprocess_guitar_tonal(output, source_tonal)
             else:
-                output_chw = None
-                if guitar_only and chord_peak_decode:
-                    output_chw = decode_chord_peak_pianoroll(
+                if use_onset_peak and onset_map is not None:
+                    output_chw = decode_lead_onset_peak_pianoroll(
                         output,
+                        onset_map,
                         category=GUITAR_CATEGORY,
                         pitch_min=GUITAR_PITCH_MIN,
                         pitch_max=GUITAR_PITCH_MAX,
-                        onset_th=onset_th,
-                        peak_min_distance=peak_min_distance,
-                        release_gap_ticks=release_gap_ticks,
+                        dur_map=dur_map,
+                        max_dur_ticks=int(DUR_HEAD_MAX_TICKS),
                     )
-                if output_chw is None:
+                else:
                     output_chw = denormalize_pianoroll_inference(
                         output, onset_th=onset_th, sustain_th=sustain_th
                     )
@@ -355,14 +429,86 @@ def predict_patches(
                     bass_masked[BASS_CATEGORY] = output_chw[BASS_CATEGORY]
                     output_chw = bass_masked
 
+            # 伴奏の vel_head は未学習で ~0.5→MIDI64 になり Lead を埋める。
+            # 強弱マップは Lead（peak / dur_vel）だけ使う。
+            patch_velocity = vel_map if (use_onset_peak or dur_vel_model is not None) else None
             predicted.append(
                 MidiPatch(
                     tonal=output_chw.transpose(1, 2, 0),
                     drum=np.zeros_like(patch.drum),
                     bar_index=patch.bar_index,
+                    velocity=patch_velocity,
                 )
             )
     return predicted
+
+
+def _drum_event_tensor_to_patch(
+    event_chw: np.ndarray,
+    source_tonal: np.ndarray,
+    *,
+    bar_index: int,
+) -> MidiPatch:
+    """(3,T,P) → 互換 MidiPatch（旧 event）。1 ドラムロール。"""
+    from makeData.event_schema import DRUM_FIXED_DURATION_TICKS, DRUM_K_PITCHES
+    from util.event_codec import decode_drum_tensor
+
+    hits = decode_drum_tensor(event_chw, force_delta_zero=True)
+    t_len, p_len = int(source_tonal.shape[1]), int(source_tonal.shape[2])
+    drum = np.zeros((t_len, p_len), dtype=np.int32)
+    vel = np.zeros((t_len, p_len), dtype=np.float32)
+    for h in hits:
+        s = int(np.clip(h.slot, 0, t_len - 1))
+        pitch = int(DRUM_K_PITCHES[h.k])
+        drum[s, pitch] = 1
+        dur = int(DRUM_FIXED_DURATION_TICKS.get(h.k, 1))
+        for d in range(1, dur):
+            if s + d < t_len:
+                drum[s + d, pitch] = 2
+        vel[s, pitch] = float(h.velocity)
+    zeros_tonal = np.zeros_like(source_tonal)
+    return MidiPatch(
+        tonal=zeros_tonal.transpose(1, 2, 0),
+        drum=drum,
+        bar_index=bar_index,
+        velocity=vel,
+    )
+
+
+def _drum_kit24_tensor_to_patch(
+    kit_chw: np.ndarray,
+    source_tonal: np.ndarray,
+    *,
+    bar_index: int,
+    onset_th: float,
+) -> MidiPatch:
+    """(24,T,W) kit → 1 ドラムロール MidiPatch（form 出力用）。"""
+    from util.event_codec import kit24_to_drum_roll
+
+    drum, vel = kit24_to_drum_roll(kit_chw, onset_th=onset_th)
+    t_len, p_len = int(source_tonal.shape[1]), int(source_tonal.shape[2])
+    if drum.shape[0] != t_len or drum.shape[1] != p_len:
+        out_d = np.zeros((t_len, p_len), dtype=np.int32)
+        out_v = np.zeros((t_len, p_len), dtype=np.float32)
+        h = min(t_len, drum.shape[0])
+        w = min(p_len, drum.shape[1])
+        out_d[:h, :w] = drum[:h, :w]
+        out_v[:h, :w] = vel[:h, :w]
+        drum, vel = out_d, out_v
+    zeros_tonal = np.zeros_like(source_tonal)
+    return MidiPatch(
+        tonal=zeros_tonal.transpose(1, 2, 0),
+        drum=drum,
+        bar_index=bar_index,
+        velocity=vel,
+    )
+
+
+def _append_scalar_map(tensor: torch.Tensor, value: float) -> torch.Tensor:
+    """(B,C,H,W) → (B,C+1,H,W)。定数チャンネルを1本足す。"""
+    b, _, h, w = tensor.shape
+    cond = tensor.new_full((b, 1, h, w), float(value))
+    return torch.cat([tensor, cond], dim=1)
 
 
 def predict_drum_patches(
@@ -374,17 +520,34 @@ def predict_drum_patches(
     onset_th: float = 0.35,
     bpm: float = 120.0,
     beat_type: str = "eight_basic",
+    density: float = 0.5,
+    fill: float = 0.0,
+    genre: torch.Tensor | None = None,
     temperature: float = 1.0,
+    seed: int | None = None,
 ) -> list[MidiPatch]:
-    """drum U-Net 推論。out (1,H,W) → drum_chw。tonal はゼロ。
+    """drum U-Net 推論。out kit24 / event3 / 1ch。最終は 1 ドラムロール。
 
-    入力は tonal11 + BPM1 + beat_onehot12 = 24ch（旧 12ch ckpt は非互換）。
-    CVAE ckpt の場合は model.sample() を呼ぶため同じ入力でも毎回出力が変わる。
+    入力チャンネルは ckpt の in_channels に合わせる:
+      18 = tonal11 + bpm1 + time_feel4 + density1 + fill1（合意・現行）
+      26 = tonal11 + bpm1 + time_feel12 + density1 + fill1（旧・非推奨）
+      14 = tonal11 + bpm1 + density1 + fill1（旧）
+      24 = tonal11 + bpm1 + beat12（旧）
     """
     is_cvae = isinstance(model, (CVAEUNet, FiLMCVAEUNet))
+    in_ch = model_in_channels(model, default=18)
+    if is_cvae and seed is not None:
+        torch.manual_seed(int(seed))
+    genre_b: torch.Tensor | None = None
+    if genre is not None:
+        genre_b = genre.to(device=device, dtype=torch.float32)
+        if genre_b.dim() == 1:
+            genre_b = genre_b.unsqueeze(0)
     predicted: list[MidiPatch] = []
     with torch.no_grad():
-        for patch in patches:
+        for i, patch in enumerate(patches):
+            if is_cvae and seed is not None:
+                torch.manual_seed(int(seed) + i * 997)
             source_tonal = patch.tonal_chw
             if input_mode == "full":
                 model_input = source_tonal
@@ -394,19 +557,76 @@ def predict_drum_patches(
             tensor = torch.from_numpy(normalize_pianoroll(model_input)).unsqueeze(0).to(device)
             if tensor.shape[1] == 11:
                 tensor = _append_bpm_cond(tensor, bpm)
-            if tensor.shape[1] == 12:
-                tensor = _append_beat_cond(tensor, beat_type)
+            if in_ch == 18:
+                # 合意: bpm → time_feel4 → density → fill
+                if tensor.shape[1] == 12:
+                    tensor = _append_time_feel_cond(tensor, beat_type)
+                if tensor.shape[1] == 16:
+                    tensor = _append_scalar_map(tensor, density)
+                    tensor = _append_scalar_map(tensor, fill)
+            elif in_ch == 26:
+                # 旧 feel12（再学習前 ckpt 互換）
+                if tensor.shape[1] == 12:
+                    tensor = _append_beat_cond(tensor, beat_type)
+                if tensor.shape[1] == 24:
+                    tensor = _append_scalar_map(tensor, density)
+                    tensor = _append_scalar_map(tensor, fill)
+            elif in_ch == 14:
+                if tensor.shape[1] == 12:
+                    tensor = _append_scalar_map(tensor, density)
+                    tensor = _append_scalar_map(tensor, fill)
+            elif in_ch >= 24:
+                if tensor.shape[1] == 12:
+                    tensor = _append_beat_cond(tensor, beat_type)
+                if in_ch >= 26 and tensor.shape[1] == 24:
+                    tensor = _append_scalar_map(tensor, density)
+                    tensor = _append_scalar_map(tensor, fill)
+            if tensor.shape[1] != in_ch:
+                raise ValueError(
+                    f"drum model expects {in_ch} input channels, got {tensor.shape[1]}"
+                )
 
             if is_cvae:
-                logits = model.sample(tensor, temperature=temperature)
+                sample_kw: dict = {"temperature": temperature}
+                if genre_b is not None and isinstance(model, FiLMCVAEUNet):
+                    sample_kw["genre"] = genre_b
+                logits = model.sample(tensor, **sample_kw)
             else:
                 logits = model(tensor)
-            prob = torch.sigmoid(logits).squeeze(0).cpu().numpy()  # (1,H,W)
-            if prob.ndim == 2:
-                prob = prob[np.newaxis, ...]
-            drum = (prob[0] >= onset_th).astype(np.float32)  # (H,W)
-            drum_int = (drum > 0).astype(np.int32)
+            raw = logits.squeeze(0)
+            if raw.ndim == 2:
+                raw = raw.unsqueeze(0)
 
+            n_out = int(raw.shape[0])
+            if n_out >= 24:
+                # kit24 → 1 ドラムロール
+                kit = torch.sigmoid(raw[:24]).detach().cpu().numpy()
+                predicted.append(
+                    _drum_kit24_tensor_to_patch(
+                        kit,
+                        source_tonal,
+                        bar_index=patch.bar_index,
+                        onset_th=float(onset_th),
+                    )
+                )
+                continue
+            if n_out >= 3:
+                onset_score = raw[0].detach().cpu().numpy()
+                delta_u = torch.sigmoid(raw[1]).detach().cpu().numpy()
+                vel_u = torch.sigmoid(raw[2]).detach().cpu().numpy()
+                event_chw = np.stack([onset_score, delta_u, vel_u], axis=0)
+                predicted.append(
+                    _drum_event_tensor_to_patch(
+                        event_chw,
+                        source_tonal,
+                        bar_index=patch.bar_index,
+                    )
+                )
+                continue
+
+            prob = torch.sigmoid(raw).detach().cpu().numpy()
+            drum = (prob[0] >= onset_th).astype(np.float32)
+            drum_int = (drum > 0).astype(np.int32)
             zeros_tonal = np.zeros_like(source_tonal)
             predicted.append(
                 MidiPatch(

@@ -7,13 +7,14 @@
 from __future__ import annotations
 
 # 軸 ID（安定キー）と表示名
+# 6軸: rock/jazz/electronic/classical/energy/ballad
+# 廃止: tempo_fast（BPM は prior）, bgm（ballad に吸収）
 MUSIC_AXES: tuple[str, ...] = (
     "rock",
     "jazz",
     "electronic",
     "classical",
-    "uptempo",
-    "bgm",
+    "energy",
     "ballad",
 )
 
@@ -31,15 +32,16 @@ TAG_TO_AXIS: dict[str, str] = {
     "house": "electronic",
     "ambient": "electronic",
     "classical": "classical",
-    # mood / theme（Jamendo moodtheme 系）
-    "energetic": "uptempo",
-    "upbeat": "uptempo",
-    "fast": "uptempo",
-    "relaxing": "bgm",
-    "relax": "bgm",
-    "calm": "bgm",
-    "chill": "bgm",
-    "meditative": "bgm",
+    # 勢い（旧 tempo_fast タグは energy へ）
+    "energetic": "energy",
+    "upbeat": "energy",
+    "fast": "energy",
+    # soft / 旧 bgm → ballad
+    "relaxing": "ballad",
+    "relax": "ballad",
+    "calm": "ballad",
+    "chill": "ballad",
+    "meditative": "ballad",
     "ballad": "ballad",
     "romantic": "ballad",
     "melancholic": "ballad",
@@ -77,6 +79,13 @@ def axis_index(name: str) -> int:
 
 def empty_scores() -> dict[str, float]:
     return {a: 0.0 for a in MUSIC_AXES}
+
+
+def scores_to_vec(scores: dict[str, float] | None) -> list[float]:
+    """MUSIC_AXES 順の 6-dim リスト。None / 欠損は 0。"""
+    if not scores:
+        return [0.0] * len(MUSIC_AXES)
+    return [float(scores.get(a, 0.0)) for a in MUSIC_AXES]
 
 
 def tags_to_scores(tags: list[str] | set[str]) -> dict[str, float]:

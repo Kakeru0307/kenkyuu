@@ -58,11 +58,20 @@ def generate_drum_music(
     checkpoint: Path = DEFAULT_CHECKPOINT,
     identity: bool = False,
     onset_th: float = 0.35,
-    beat_type: str = "eight_basic",
+    beat_type: str = "straight_8",
+    density: float = 0.5,
+    fill: float = 0.0,
+    genre: Any | None = None,
+    seed: int | None = None,
+    temperature: float = 1.0,
     model: Any | None = None,
     device: Any | None = None,
 ) -> muspy.Music:
-    """進行骨格からドラムを生成し、muspy.Music を返す。"""
+    """進行骨格からドラムを生成し、muspy.Music を返す。
+
+    現行 ckpt(18ch): time_feel4 + density + fill + genre。
+    beat_type 名は legacy map で 4値（straight_8/16, swing, half）へ落とす。
+    """
     ckpt = Path(checkpoint)
     if not identity and not ckpt.is_file():
         raise FileNotFoundError(f"drum checkpoint がありません: {ckpt}")
@@ -103,6 +112,11 @@ def generate_drum_music(
                 onset_th=onset_th,
                 bpm=float(bpm),
                 beat_type=beat_type,
+                density=float(density),
+                fill=float(fill),
+                genre=genre,
+                temperature=float(temperature),
+                seed=seed,
             )
 
     music = patches_to_music(output_patches)
@@ -127,8 +141,8 @@ def main() -> None:
     parser.add_argument(
         "--beat-type",
         type=str,
-        default="eight_basic",
-        help="ドラム型（BEAT_TYPES のいずれか）",
+        default="straight_8",
+        help="time_feel: straight_8 / straight_16 / swing / half（旧 BEAT_TYPES 名も可）",
     )
     args = parser.parse_args()
 
@@ -154,6 +168,7 @@ def main() -> None:
         checkpoint=args.checkpoint,
         onset_th=args.onset_th,
         beat_type=args.beat_type,
+        seed=args.seed,
     )
     MIDI_DIR.mkdir(parents=True, exist_ok=True)
     out = args.output or (

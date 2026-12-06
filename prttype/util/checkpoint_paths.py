@@ -35,10 +35,17 @@ def resolve_part_checkpoint(
 ) -> Path:
     """役割フォルダから最新の演奏モデル ckpt を解決する。
 
-    優先順: cvae → unet → 旧 unet_last.pt
+    優先順:
+      lead: keep_chorder_cvae → cvae → unet → 旧 unet_last.pt
+      他: cvae → unet → 旧 unet_last.pt
     どれも無ければ期待パス（unet）を返す（呼び出し側で FileNotFoundError になる）。
     """
     root = Path(checkpoint_dir) if checkpoint_dir is not None else (CHECKPOINTS / role)
+    # 本線 lead は keep_chorder を正とする（忘れ防止）
+    if role == "lead":
+        keep_chorder = root / "lead_keep_chorder_cvae_last.pt"
+        if keep_chorder.is_file():
+            return keep_chorder
     cvae_path = root / part_ckpt_name(role, cvae=True)
     unet_path = root / part_ckpt_name(role, cvae=False)
     legacy = root / "unet_last.pt"
@@ -48,8 +55,6 @@ def resolve_part_checkpoint(
         return unet_path
     if legacy.is_file():
         return legacy
-    if prefer_cvae and cvae_path.is_file():
-        return cvae_path
     return unet_path
 
 

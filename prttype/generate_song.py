@@ -45,7 +45,6 @@ def generate_song(
     bars_per_chord: int = 1,
     backing_ckpt: Path = BACKING_CKPT,
     lead_ckpt: Path = LEAD_CKPT,
-    lead_onset_th: float = 0.3,
     output: Path | None = None,
     with_lead: bool = True,
     with_backing: bool = True,
@@ -89,7 +88,6 @@ def generate_song(
             checkpoint=lead_ckpt,
             save_skeleton=False,
             guitar_program=GUITAR_OVERDRIVE_PROGRAM,
-            onset_th=lead_onset_th,
             blocked_power_onsets=blocked_power_onsets,
             apply_tech=apply_tech,
             tech_checkpoint=tech_checkpoint,
@@ -162,7 +160,6 @@ def main() -> None:
     )
     parser.add_argument("--backing-ckpt", type=Path, default=BACKING_CKPT)
     parser.add_argument("--lead-ckpt", type=Path, default=LEAD_CKPT)
-    parser.add_argument("--lead-onset-th", type=float, default=0.3)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--no-lead", action="store_true", help="バッキングのみ")
     parser.add_argument("--no-backing", action="store_true", help="リードのみ")
@@ -206,7 +203,6 @@ def main() -> None:
         bars_per_chord=params.bars_per_chord,
         backing_ckpt=args.backing_ckpt,
         lead_ckpt=args.lead_ckpt,
-        lead_onset_th=args.lead_onset_th,
         output=args.output,
         with_lead=not args.no_lead,
         with_backing=not args.no_backing,

@@ -210,7 +210,7 @@ def _reinforce_kick_roots(
         existing.add(t4)
         bar_counts[bar] += 1
         bass_track.append(
-            muspy.Note(time=t4, pitch=root, duration=BEAT_TICKS, velocity=100)
+            muspy.Note(time=t4, pitch=root, duration=BEAT_TICKS, velocity=80)
         )
     bass_track.notes = sorted(bass_track.notes, key=lambda n: (n.time, n.pitch))
     return music
@@ -275,7 +275,6 @@ def generate_bass_music(
                 guitar_only=False,
                 bass_only=True,
                 onset_th=onset_th,
-                chord_peak_decode=False,
                 bpm=float(bpm),
             )
 
@@ -304,7 +303,7 @@ def generate_bass_music(
             strict=True,
         )
         music = prune_off_kick_bass(music, kick_times, keep_beat_ticks=True)
-        music = boost_kick_aligned_bass(music, kick_times, velocity=100, window=0)
+        music = boost_kick_aligned_bass(music, kick_times, velocity=95, window=0)
     music = _apply_tempo(music, bpm)
     return music
 

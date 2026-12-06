@@ -39,10 +39,22 @@ from sample_structure_params import resolve_structure_params
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_CHECKPOINT = resolve_part_checkpoint("lead")
 DEFAULT_PRIOR_CHECKPOINT = resolve_structure_prior_checkpoint()
+# 強弱がこの MIDI velocity 未満のノートは捨てる（弱い発音の掃除）
+DEFAULT_LEAD_MIN_VELOCITY = 45
 
 
 def _apply_tempo(music: muspy.Music, bpm: float) -> muspy.Music:
     music.tempos = [muspy.Tempo(time=0, qpm=float(bpm))]
+    return music
+
+
+def _drop_soft_lead_notes(music: muspy.Music, *, min_velocity: int) -> muspy.Music:
+    """Lead トラックで min_velocity 未満のノートを除去する。"""
+    th = max(1, int(min_velocity))
+    for track in music.tracks:
+        if track.is_drum:
+            continue
+        track.notes = [n for n in track.notes if int(n.velocity) >= th]
     return music
 
 
@@ -91,21 +103,29 @@ def generate_lead_music(
     checkpoint: Path = DEFAULT_CHECKPOINT,
     guitar_program: int = GUITAR_OVERDRIVE_PROGRAM,
     identity: bool = False,
-    onset_th: float = 0.41,
+    onset_th: float = 0.50,
     sustain_th: float = 0.64,
     seed: int | None = None,
     temperature: float = 1.0,
+    blocked_power_onsets: set[int] | frozenset[int] | None = None,
+    section_role: str | None = None,
+    lead_onset_peak: bool = False,
+    min_velocity: int = 1,
     max_onsets_per_bar: int = 6,
     max_note_duration_ticks: int = 8,
     harmony_thin_level: int = 0,
-    blocked_power_onsets: set[int] | frozenset[int] | None = None,
-    section_role: str | None = None,
     model=None,
+    dur_vel_model=None,
     device=None,
+    genre=None,
 ) -> muspy.Music:
-    """進行からリードを生成し、muspy.Music を返す（ファイル保存なし）。"""
-    from util.lead_phrase import cap_lead_note_durations, thin_lead_melody
+    """進行からリードを生成し、muspy.Music を返す（ファイル保存なし）。
 
+    既定は text30_fsbs 系: しきい値デコード + thin_lead（peak/dur_vel なし）。
+    lead_onset_peak: 発音マップの山で発音（新経路）。
+    min_velocity: これ未満の velocity ノートは捨てる（1 で無効）。
+    genre: MUSIC_AXES(6) ベクトル（torch.Tensor / list / None）。genre_proj 付き ckpt 用。
+    """
     spec = get_progression(progression)
 
     skeleton = build_backing_skeleton_music(
@@ -132,9 +152,14 @@ def generate_lead_music(
             if model is None or device is None:
                 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 model = load_model(checkpoint, device)
-            # lead は chord_peak_decode しない（densify でノート壁・空区間が出るため）。
             # power は後段 _shape_lead_voicings で処理。
             allow_power_chords = model_in_channels(model) >= 13
+            genre_t = None
+            if genre is not None:
+                if not isinstance(genre, torch.Tensor):
+                    genre_t = torch.tensor(genre, dtype=torch.float32)
+                else:
+                    genre_t = genre
             output_patches = predict_patches(
                 model,
                 patches,
@@ -146,9 +171,11 @@ def generate_lead_music(
                 seed=seed,
                 temperature=float(temperature),
                 bpm=float(bpm),
-                chord_peak_decode=False,
                 blocked_power_onsets=blocked_power_onsets,
                 section_role=section_role,
+                lead_onset_peak=bool(lead_onset_peak),
+                dur_vel_model=dur_vel_model,
+                genre=genre_t,
             )
 
     # lead は all-onset 固定分割しない。blob は分割なしで1ノート。
@@ -165,23 +192,21 @@ def generate_lead_music(
         allow_power_chords=allow_power_chords,
         blocked_power_onsets=blocked_power_onsets,
     )
+    from util.lead_phrase import cap_lead_note_durations, thin_lead_melody
+
     music = thin_lead_melody(
         music,
         key=key,
-        mode=spec.mode,
+        mode=str(spec.mode),
         progression=spec,
-        bars=bars,
-        bars_per_chord=bars_per_chord,
-        max_onsets_per_bar=max_onsets_per_bar,
-        harmony_thin_level=harmony_thin_level,
+        bars=int(bars),
+        bars_per_chord=int(bars_per_chord),
+        max_onsets_per_bar=int(max_onsets_per_bar),
+        harmony_thin_level=int(harmony_thin_level),
     )
-    # 次ノートまで切断は常時。max<=0 なら絶対上限なし（next-cut のみ）。
-    music = cap_lead_note_durations(
-        music,
-        max_duration_ticks=max_note_duration_ticks,
-        cut_to_next=True,
-        protect_keys=None,
-    )
+    music = cap_lead_note_durations(music, max_duration_ticks=int(max_note_duration_ticks))
+    if int(min_velocity) > 1:
+        music = _drop_soft_lead_notes(music, min_velocity=int(min_velocity))
     music = _apply_tempo(music, bpm)
     return music
 
@@ -198,13 +223,10 @@ def generate_lead(
     save_skeleton: bool = False,
     guitar_program: int = GUITAR_OVERDRIVE_PROGRAM,
     identity: bool = False,
-    onset_th: float = 0.41,
+    onset_th: float = 0.50,
     sustain_th: float = 0.64,
     seed: int | None = None,
     temperature: float = 1.0,
-    max_onsets_per_bar: int = 6,
-    max_note_duration_ticks: int = 8,
-    harmony_thin_level: int = 0,
     blocked_power_onsets: set[int] | frozenset[int] | None = None,
     apply_tech: bool = True,
     tech_checkpoint: Path | None = None,
@@ -246,9 +268,6 @@ def generate_lead(
         sustain_th=sustain_th,
         seed=seed,
         temperature=temperature,
-        max_onsets_per_bar=max_onsets_per_bar,
-        max_note_duration_ticks=max_note_duration_ticks,
-        harmony_thin_level=harmony_thin_level,
         blocked_power_onsets=blocked_power_onsets,
     )
     save_music(music, output_path)
@@ -308,40 +327,11 @@ def main() -> None:
     # 旧CLI互換。スケルトンは常に保存しない。
     parser.add_argument("--no-skeleton", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--guitar-program", type=int, default=GUITAR_OVERDRIVE_PROGRAM)
-    parser.add_argument("--onset-th", type=float, default=0.41, help="発音とみなすしきい値")
-    parser.add_argument(
-        "--sustain-th",
-        type=float,
-        default=0.72,
-        help="sustain とみなすしきい値（低いほど長音になり細切れ減）",
-    )
     parser.add_argument(
         "--temperature",
         type=float,
         default=1.0,
         help="CVAE sample temperature（大きいほど多様）",
-    )
-    parser.add_argument(
-        "--max-onsets-per-bar",
-        type=int,
-        default=6,
-        help="小節あたりの最大 onset 数（超過は弱い音から削除）",
-    )
-    parser.add_argument(
-        "--max-note-duration-ticks",
-        type=int,
-        default=8,
-        help="ノート最大長（resolution=4 で 8=2分相当）。0 以下で cap オフ",
-    )
-    parser.add_argument(
-        "--harmony-thin-level",
-        type=int,
-        default=0,
-        choices=[0, 1, 2, 3, 4],
-        help=(
-            "進行外音の扱い: 0=現状 / 1=ハード落としなし / "
-            "2=減点弱め / 3=和声ほぼ無視 / 4=和声スコアなし"
-        ),
     )
     parser.add_argument(
         "--no-apply-tech",
@@ -384,13 +374,8 @@ def main() -> None:
         output=args.output,
         save_skeleton=False,
         guitar_program=args.guitar_program,
-        onset_th=args.onset_th,
-        sustain_th=args.sustain_th,
         seed=args.seed,
         temperature=args.temperature,
-        max_onsets_per_bar=args.max_onsets_per_bar,
-        max_note_duration_ticks=args.max_note_duration_ticks,
-        harmony_thin_level=args.harmony_thin_level,
         apply_tech=not args.no_apply_tech,
         tech_checkpoint=args.tech_checkpoint,
         tech_seed=args.seed,

@@ -71,10 +71,7 @@ def generate_backing_music(
     identity: bool = False,
     seed: int | None = None,
     temperature: float = 1.0,
-    chord_peak_decode: bool = False,
     onset_th: float = 0.3,
-    peak_min_distance: int = 2,
-    release_gap_ticks: int = 1,
     onset_segment_ticks: int = 0,
     stroke_groove: str | None = None,
     model: Any | None = None,
@@ -129,10 +126,7 @@ def generate_backing_music(
                 seed=seed,
                 temperature=temperature,
                 bpm=float(bpm),
-                chord_peak_decode=chord_peak_decode,
                 onset_th=onset_th,
-                peak_min_distance=peak_min_distance,
-                release_gap_ticks=release_gap_ticks,
                 stroke_groove=groove,
             )
 
@@ -162,10 +156,7 @@ def generate_backing(
     identity: bool = False,
     seed: int | None = None,
     temperature: float = 1.0,
-    chord_peak_decode: bool = False,
     onset_th: float = 0.3,
-    peak_min_distance: int = 2,
-    release_gap_ticks: int = 1,
     onset_segment_ticks: int = 0,
     model: Any | None = None,
     device: Any | None = None,
@@ -196,10 +187,7 @@ def generate_backing(
         identity=identity,
         seed=seed,
         temperature=temperature,
-        chord_peak_decode=chord_peak_decode,
         onset_th=onset_th,
-        peak_min_distance=peak_min_distance,
-        release_gap_ticks=release_gap_ticks,
         onset_segment_ticks=onset_segment_ticks,
         model=model,
         device=device,
@@ -281,11 +269,6 @@ def main() -> None:
         help="CVAE のサンプリング温度（CVAE checkpoint のみ）",
     )
     parser.add_argument(
-        "--chord-peak-decode",
-        action="store_true",
-        help="コード共通ピークデコードをON（既定OFF）",
-    )
-    parser.add_argument(
         "--onset-segment-ticks",
         type=int,
         default=0,
@@ -333,7 +316,6 @@ def main() -> None:
         guitar_program=args.guitar_program,
         seed=args.seed,
         temperature=args.temperature,
-        chord_peak_decode=args.chord_peak_decode,
         onset_segment_ticks=args.onset_segment_ticks,
         apply_tech=bool(args.apply_tech),
         tech_checkpoint=args.tech_checkpoint,

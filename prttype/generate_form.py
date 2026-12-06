@@ -21,27 +21,34 @@ from generate_bass import DEFAULT_CHECKPOINT as DEFAULT_BASS_CHECKPOINT
 from generate_bass import generate_bass_music
 from generate_drum import DEFAULT_CHECKPOINT as DEFAULT_DRUM_CHECKPOINT
 from generate_drum import extract_kick_times, generate_drum_music
-from generate_lead import DEFAULT_CHECKPOINT as DEFAULT_LEAD_CHECKPOINT
+from generate_lead import DEFAULT_CHECKPOINT as _DEFAULT_LEAD_PART
 from generate_lead import generate_lead_music
-from inference import MIDI_DIR, load_model
+from inference import MIDI_DIR, deduplicate_notes, load_model
 from makeData.constants import TICKS_PER_BAR
 from makeData.progressions import PROGRESSION_BY_NAME
-from util.ensemble_lock import (
-    build_drum_grid,
-    collect_onsets,
-    shift_lead_to_gaps,
-    snap_music_to_grid,
-)
-from util.midi_music_utils import crop_music_to_bars, power_chord_attack_times
+from util.midi_music_utils import crop_music_to_bars, tile_music_bars
 
 # パッチ化下限。編成 span が短いときはこれで生成してから crop する。
 _GEN_MIN_BARS = 8
+# 旧 CVAE ドラム: 区間内は短いループをタイルし、区間末1小節だけ別 seed でフィル。
+_DRUM_LOOP_BARS = 2
+_DRUM_FILL_SEED_OFFSET = 907
 from util.patch_to_midi import save_music
-from util.program_utils import GUITAR_OVERDRIVE_PROGRAM
+from util.program_utils import guitar_program_for_energy
 from sample_structure_params import resolve_structure_params
-from song_form import ArrSpan, SongForm, sample_song_form
+from song_form import ArrSpan, SongForm, sample_song_form, section_role_to_id
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+# 音並びは lead_cvae。長さ・大きさは lead_dur_vel（別 ckpt）。
+_LEAD_DUR_VEL = (
+    SCRIPT_DIR.parents[1]
+    / "data_local"
+    / "checkpoints"
+    / "lead_dur_vel"
+    / "lead_dur_vel_cvae_last.pt"
+)
+DEFAULT_LEAD_CHECKPOINT = _DEFAULT_LEAD_PART
+DEFAULT_LEAD_DUR_VEL_CHECKPOINT = _LEAD_DUR_VEL if _LEAD_DUR_VEL.is_file() else None
 
 
 def _shift_and_merge(
@@ -114,6 +121,8 @@ def _write_form_manifest(
     va: tuple[float, float],
     form: SongForm,
     lead_seed_base: int | None = None,
+    guitar_program: int | None = None,
+    energy: str | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "id": path.stem,
@@ -124,6 +133,8 @@ def _write_form_manifest(
         "key": key,
         "bpm": float(bpm),
         "va": [float(va[0]), float(va[1])],
+        "energy": energy,
+        "guitar_program": guitar_program,
         "template_id": form.template_id,
         "lead_seed_base": lead_seed_base,
         "sections": [
@@ -152,14 +163,11 @@ def _apply_lead_note_techs(
     *,
     seed: int | None,
 ) -> None:
-    """Lead にノート単位奏法付与し、曲全体のトラック velocity バランスを適用。"""
-    from guitar_tech.apply_midi import (
-        apply_techniques_to_midi,
-        balance_track_velocities,
-    )
+    """Lead にノート単位奏法付与のみ（強さの上書きはしない）。"""
+    from guitar_tech.apply_midi import apply_techniques_to_midi
     from guitar_tech.params import NONE_BIAS
 
-    ckpt = Path("checkpoints/guitar_tech/guitar_tech_apply_last.pt")
+    ckpt = SCRIPT_DIR / "checkpoints" / "guitar_tech" / "guitar_tech_apply_last.pt"
     if not ckpt.is_file():
         return
     apply_techniques_to_midi(
@@ -173,7 +181,6 @@ def _apply_lead_note_techs(
         role="lead",
         instrument_name="Lead",
     )
-    balance_track_velocities(midi_path, out_path=midi_path)
 
 
 def generate_form(
@@ -188,30 +195,25 @@ def generate_form(
     va: tuple[float, float] = (0.0, 0.0),
     checkpoint: Path = DEFAULT_CHECKPOINT,
     lead_checkpoint: Path = DEFAULT_LEAD_CHECKPOINT,
+    lead_dur_vel_checkpoint: Path | None = DEFAULT_LEAD_DUR_VEL_CHECKPOINT,
     bass_checkpoint: Path = DEFAULT_BASS_CHECKPOINT,
     drum_checkpoint: Path = DEFAULT_DRUM_CHECKPOINT,
     output: Path | None = None,
-    guitar_program: int = GUITAR_OVERDRIVE_PROGRAM,
+    guitar_program: int | None = None,
     seed: int | None = None,
     temperature: float = 1.0,
-    chord_peak_decode: bool = False,
     onset_segment_ticks: int = 0,
     with_lead: bool = True,
-    harmony_thin_level: int = 0,
-    max_onsets_per_bar: int = 6,
-    max_note_duration_ticks: int = 8,
-    lead_motif_score: bool = False,
-    motif_before_output: Path | None = None,
-    lead_onset_th: float | None = None,
-    lead_sustain_th: float | None = None,
     lead_temperature: float | None = None,
     models: dict | None = None,
+    music_scores: dict[str, float] | None = None,
 ) -> Path:
     """構成テンプレに沿って 4 パートを連結し、1本の MIDI と form_manifest を保存する。
 
-    lead_motif_score: 区間 role に応じたメロ反復／変化スコアで lead を整える。
-    motif_before_output: 指定時、スコア適用前の同一生成を別 MIDI に保存する。
-    models: バッチ用。{'device','backing','lead','drum','bass'} を渡すと再ロードしない。
+    models: バッチ用。{'device','backing','lead','lead_dur_vel','drum','bass'} を渡すと再ロードしない。
+    学習済み lead_dur_vel（大きさ）と奏法付与は既定で使う。
+    music_scores: condition encoder の MUSIC_AXES → lead.sample(genre=...)。
+    グリッド寄せ・power 遮蔽などのヒューリスティック後方補正は入れない。
     """
     bass_ckpt = Path(bass_checkpoint)
     drum_ckpt = Path(drum_checkpoint)
@@ -228,6 +230,16 @@ def generate_form(
         va=va,
         bpm=float(bpm),
     )
+    song_energy = form.sections[0].song_energy if form.sections else "mid"
+    resolved_guitar_program = (
+        int(guitar_program)
+        if guitar_program is not None
+        else guitar_program_for_energy(song_energy)
+    )
+    print(
+        f"[timbre] song_energy={song_energy} guitar_program={resolved_guitar_program}",
+        flush=True,
+    )
     MIDI_DIR.mkdir(parents=True, exist_ok=True)
     stem = (
         f"form_{form.template_id}_{progression}_{key}_"
@@ -237,34 +249,51 @@ def generate_form(
 
     import torch
 
+    from data.music_condition.axis_tag_map import scores_to_vec
+
     if models is not None:
         device = models["device"]
         backing_model = models["backing"]
         lead_model = models.get("lead") if with_lead else None
+        # 履歴 text30_fsbs 系: lead はしきい値デコードのみ（dur_vel なし）
+        lead_dur_vel_model = None
         drum_model = models["drum"]
         bass_model = models["bass"]
+        _ = lead_dur_vel_checkpoint
     else:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         backing_model = load_model(checkpoint, device)
         lead_model = load_model(lead_checkpoint, device) if with_lead else None
+        lead_dur_vel_model = None
+        _ = lead_dur_vel_checkpoint  # 互換引数。本線復元まで未使用
         drum_model = load_model(drum_ckpt, device)
         bass_model = load_model(bass_ckpt, device)
+
+    genre_vec = None
+    if music_scores:
+        genre_vec = torch.tensor(scores_to_vec(music_scores), dtype=torch.float32)
+        top = sorted(music_scores.items(), key=lambda kv: -float(kv[1]))[:3]
+        print(
+            f"[genre] axes={ {k: round(float(v), 2) for k, v in top} }",
+            flush=True,
+        )
 
     music: muspy.Music | None = None
     bar_offset = 0
     section_notes: list[tuple[str, str, str, str, int, int, int, int, int]] = []
     has_lead_notes = False
 
-    # lead は常に区間別 seed（本番 seed なしでも base を1回発行して同じ式を使う）
+    # 同じ role（Aメロ同士など）は同じ seed。出現順 i では分けない。
     lead_seed_base = int(seed) if seed is not None else random.randint(0, 2**31 - 1)
     print(
         f"[lead-seed] base={lead_seed_base} "
         f"(source={'cli' if seed is not None else 'random'}; "
-        f"section i → base+i*1009+j*91)"
+        f"role → base+role_id*1009+j*91)"
     )
 
     for i, section in enumerate(form.sections):
-        section_seed = None if seed is None else int(seed) + i
+        role_id = section_role_to_id(section.role)
+        section_seed = None if seed is None else int(seed) + role_id * 1009
         decode = section.decode_params
         prog = section.progression
         n_backing = n_lead = n_drum = n_bass = 0
@@ -277,29 +306,79 @@ def generate_form(
             tick_offset = bar_offset * TICKS_PER_BAR
             # パッチ化は 8 小節以上必須。短 span（lead_build の半区間など）は生成後に crop。
             gen_bars = max(_GEN_MIN_BARS, int(span.bars))
-            # 噛み合わせ: drum → backing(グリッド) → bass(キック) → lead(隙間)
+            # drum → backing → bass(キック) → lead。ヒューリスティックな後寄せはしない。
             drum_part: muspy.Music | None = None
             backing_part: muspy.Music | None = None
 
             if span.has("drum"):
-                drum_part = generate_drum_music(
+                # seed 無しだと CVAE でも再現・区間差が曖昧なので lead 系と同じく渡す
+                drum_seed = (
+                    int(span_seed)
+                    if span_seed is not None
+                    else int(lead_seed_base) + role_id * 1009 + j * 17 + 401
+                )
+                # 区間内ループ＋区間末フィル（デコードではなく組み立て）
+                last_drum_j = max(
+                    (k for k, s in enumerate(spans) if s.has("drum")),
+                    default=-1,
+                )
+                use_fill = j == last_drum_j and int(span.bars) >= 2
+                body_bars = int(span.bars) - (1 if use_fill else 0)
+                loop_bars = min(_DRUM_LOOP_BARS, max(1, body_bars))
+                groove = generate_drum_music(
                     progression=prog,
                     key=key,
-                    bars=gen_bars,
+                    bars=_GEN_MIN_BARS,
                     bpm=bpm,
                     bars_per_chord=bars_per_chord,
                     checkpoint=drum_ckpt,
                     onset_th=float(decode["drum_onset_th"]),
                     beat_type=section.beat_type,
+                    density=0.55,
+                    fill=0.0,
+                    genre=genre_vec,
+                    seed=drum_seed,
+                    temperature=float(temperature),
                     model=drum_model,
                     device=device,
                 )
-                if gen_bars != span.bars:
-                    drum_part = crop_music_to_bars(drum_part, span.bars)
+                groove = crop_music_to_bars(groove, loop_bars)
+                if body_bars > 0:
+                    drum_part = tile_music_bars(
+                        groove,
+                        body_bars,
+                        loop_bars,
+                        shift_and_merge=_shift_and_merge,
+                    )
+                else:
+                    drum_part = None
+                if use_fill:
+                    fill = generate_drum_music(
+                        progression=prog,
+                        key=key,
+                        bars=_GEN_MIN_BARS,
+                        bpm=bpm,
+                        bars_per_chord=bars_per_chord,
+                        checkpoint=drum_ckpt,
+                        onset_th=float(decode["drum_onset_th"]),
+                        beat_type=section.beat_type,
+                        density=0.85,
+                        fill=1.0,
+                        genre=genre_vec,
+                        seed=int(drum_seed) + _DRUM_FILL_SEED_OFFSET,
+                        temperature=float(temperature),
+                        model=drum_model,
+                        device=device,
+                    )
+                    fill = crop_music_to_bars(fill, 1)
+                    drum_part = _shift_and_merge(
+                        drum_part,
+                        fill,
+                        tick_offset=body_bars * TICKS_PER_BAR,
+                    )
+                assert drum_part is not None
                 n_drum += sum(len(t.notes) for t in drum_part.tracks)
                 music = _shift_and_merge(music, drum_part, tick_offset=tick_offset)
-
-            grid = build_drum_grid(drum_part, bars=span.bars, subdiv_ticks=2)
 
             if span.has("backing"):
                 backing_part = generate_backing_music(
@@ -309,13 +388,10 @@ def generate_form(
                     bpm=bpm,
                     bars_per_chord=bars_per_chord,
                     checkpoint=checkpoint,
-                    guitar_program=guitar_program,
+                    guitar_program=resolved_guitar_program,
                     seed=span_seed,
                     temperature=temperature,
-                    chord_peak_decode=chord_peak_decode,
                     onset_th=float(decode["onset_th"]),
-                    peak_min_distance=int(decode["peak_min_distance"]),
-                    release_gap_ticks=int(decode["release_gap_ticks"]),
                     onset_segment_ticks=onset_segment_ticks,
                     stroke_groove=section.stroke_groove,
                     model=backing_model,
@@ -323,10 +399,6 @@ def generate_form(
                 )
                 if gen_bars != span.bars:
                     backing_part = crop_music_to_bars(backing_part, span.bars)
-                if grid:
-                    backing_part = snap_music_to_grid(
-                        backing_part, grid, max_shift=2, skip_drums=True
-                    )
                 n_backing += sum(len(t.notes) for t in backing_part.tracks)
                 music = _shift_and_merge(music, backing_part, tick_offset=tick_offset)
 
@@ -347,25 +419,14 @@ def generate_form(
                 )
                 if gen_bars != span.bars:
                     bass_part = crop_music_to_bars(bass_part, span.bars)
-                if grid:
-                    bass_part = snap_music_to_grid(
-                        bass_part, grid, max_shift=2, skip_drums=True
-                    )
                 n_bass += sum(len(t.notes) for t in bass_part.tracks)
                 music = _shift_and_merge(music, bass_part, tick_offset=tick_offset)
 
             if with_lead and lead_model is not None and span.has("lead"):
-                blocked_power = (
-                    power_chord_attack_times(backing_part)
-                    if backing_part is not None
-                    else frozenset()
-                )
-                lead_seed = int(lead_seed_base) + i * 1009 + j * 91
-                resolved_lead_onset = float(
-                    lead_onset_th
-                    if lead_onset_th is not None
-                    else decode["lead_onset_th"]
-                )
+                lead_seed = int(lead_seed_base) + role_id * 1009 + j * 91
+                # 494184a / text30_fsbs: LEAD_ONSET_FIXED 表 + しきい値デコード（peak/dur_vel なし）
+                resolved_lead_onset = float(decode["lead_onset_th"])
+                resolved_lead_sustain = float(decode.get("lead_sustain_th", 0.68))
                 lead_part = generate_lead_music(
                     progression=prog,
                     key=key,
@@ -373,36 +434,23 @@ def generate_form(
                     bpm=bpm,
                     bars_per_chord=bars_per_chord,
                     checkpoint=lead_checkpoint,
-                    guitar_program=guitar_program,
+                    guitar_program=resolved_guitar_program,
                     onset_th=resolved_lead_onset,
-                    sustain_th=float(
-                        lead_sustain_th
-                        if lead_sustain_th is not None
-                        else decode.get("lead_sustain_th", 0.64)
-                    ),
+                    sustain_th=resolved_lead_sustain,
                     seed=lead_seed,
                     temperature=float(
                         lead_temperature if lead_temperature is not None else temperature
                     ),
-                    harmony_thin_level=harmony_thin_level,
-                    max_onsets_per_bar=max_onsets_per_bar,
-                    max_note_duration_ticks=max_note_duration_ticks,
-                    blocked_power_onsets=blocked_power,
+                    blocked_power_onsets=frozenset(),
                     section_role=section.role,
+                    lead_onset_peak=False,
                     model=lead_model,
+                    dur_vel_model=None,
+                    genre=genre_vec,
                     device=device,
                 )
                 if gen_bars != span.bars:
                     lead_part = crop_music_to_bars(lead_part, span.bars)
-                blocked_gaps = collect_onsets(backing_part, tonal_only=True)
-                blocked_gaps |= collect_onsets(drum_part, drums_only=True)
-                lead_part = shift_lead_to_gaps(
-                    lead_part,
-                    blocked_gaps,
-                    collide_window=0,
-                    search_radius=2,
-                    bars=span.bars,
-                )
                 n_here = sum(len(t.notes) for t in lead_part.tracks)
                 n_lead += n_here
                 if n_here > 0:
@@ -428,45 +476,15 @@ def generate_form(
     if music is None:
         raise RuntimeError("セクションが空です")
 
+    # 区間連結後も (time, pitch) 二重が残ることがある（export は区間内だけ）
+    for track in music.tracks:
+        track.notes = deduplicate_notes(list(track.notes))
+
     music.tempos = [muspy.Tempo(time=0, qpm=float(bpm))]
-
-    if lead_motif_score and has_lead_notes:
-        from util.lead_motif_score import apply_lead_motif_scores, clone_music
-
-        if motif_before_output is not None:
-            before_path = Path(motif_before_output)
-            before_path.parent.mkdir(parents=True, exist_ok=True)
-            before = clone_music(music)
-            save_music(before, before_path)
-            _apply_lead_note_techs(before_path, seed=seed)
-            print(f"motif before: {before_path}")
-
-        stats = apply_lead_motif_scores(
-            music,
-            form,
-            key=key,
-            mode=resolved_mode,
-            fix=True,
-        )
-        print(
-            f"[lead-motif] bars={stats['bars']} fixed={stats['fixed']} "
-            f"mean={float(stats['mean_score']):.1f} hook={stats.get('hook')}"
-        )
 
     save_music(music, output_path)
     if has_lead_notes:
         _apply_lead_note_techs(output_path, seed=seed)
-    else:
-        from guitar_tech.apply_midi import balance_track_velocities
-
-        balance_track_velocities(output_path, out_path=output_path)
-
-    # 固定 velocity=80 を拍アクセント＋曲シード型で振り直す（奏法・トラックゲインの後）
-    from util.velocity_humanize import humanize_midi_file
-
-    vel_seed = int(seed) if seed is not None else int(lead_seed_base)
-    _, vel_style = humanize_midi_file(output_path, seed=vel_seed)
-    print(f"[velocity] style={vel_style} seed={vel_seed}")
 
     manifest_path = output_path.with_suffix(".json")
     _write_form_manifest(
@@ -480,6 +498,8 @@ def generate_form(
         va=va,
         form=form,
         lead_seed_base=lead_seed_base,
+        guitar_program=resolved_guitar_program,
+        energy=song_energy,
     )
 
     total = sum(len(t.notes) for t in music.tracks)
@@ -512,67 +532,28 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--lead-ckpt", type=Path, default=DEFAULT_LEAD_CHECKPOINT)
+    parser.add_argument(
+        "--lead-dur-vel-ckpt",
+        type=Path,
+        default=DEFAULT_LEAD_DUR_VEL_CHECKPOINT,
+        help="長さ・大きさ用 ckpt（省略時は lead_dur_vel、無ければ付けない）",
+    )
     parser.add_argument("--bass-ckpt", type=Path, default=DEFAULT_BASS_CHECKPOINT)
     parser.add_argument("--drum-ckpt", type=Path, default=DEFAULT_DRUM_CHECKPOINT)
     parser.add_argument("--no-lead", action="store_true", help="リードなし（他3パートは常時）")
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--guitar-program", type=int, default=GUITAR_OVERDRIVE_PROGRAM)
-    parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument(
-        "--chord-peak-decode",
-        action="store_true",
-        help="コード共通ピークデコードをON（既定OFF）",
+        "--guitar-program",
+        type=int,
+        default=None,
+        help="GM program（省略時は song_energy から 25/27/29 を自動）",
     )
+    parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument(
         "--onset-segment-ticks",
         type=int,
         default=0,
         help="backing all-onset blob 分割幅。既定0=分割なし",
-    )
-    parser.add_argument(
-        "--harmony-thin-level",
-        type=int,
-        default=0,
-        choices=[0, 1, 2, 3, 4],
-        help=(
-            "リード進行外音: 0=現状 / 1=ハード落としなし / "
-            "2=減点弱め / 3=和声ほぼ無視 / 4=和声スコアなし"
-        ),
-    )
-    parser.add_argument(
-        "--max-onsets-per-bar",
-        type=int,
-        default=6,
-        help="lead 小節あたり最大 onset（超過はスコア低い音から削除。1=最良1音のみ）",
-    )
-    parser.add_argument(
-        "--max-note-duration-ticks",
-        type=int,
-        default=8,
-        help="lead ノート最大長（resolution=4 で 8=2分）。0 以下で cap オフ",
-    )
-    parser.add_argument(
-        "--lead-motif-score",
-        action="store_true",
-        help="lead 小節の反復／変化スコアでピッチを整える",
-    )
-    parser.add_argument(
-        "--motif-before-output",
-        type=Path,
-        default=None,
-        help="--lead-motif-score 時、適用前 MIDI の保存先（同一生成の比較用）",
-    )
-    parser.add_argument(
-        "--lead-onset-th",
-        type=float,
-        default=None,
-        help="lead onset 閾値上書き（省略時は区間 energy の lead_onset_th）",
-    )
-    parser.add_argument(
-        "--lead-sustain-th",
-        type=float,
-        default=None,
-        help="lead sustain 閾値上書き（省略時は区間 energy の lead_sustain_th）",
     )
     parser.add_argument(
         "--lead-temperature",
@@ -581,6 +562,18 @@ def main() -> None:
         help="lead CVAE temperature（省略時は --temperature）",
     )
     parser.add_argument("--list-templates", action="store_true")
+    parser.add_argument(
+        "--form-source",
+        choices=("hand", "fseq", "flen"),
+        default="hand",
+        help="構成: hand=手書き / fseq=Memo並び+秒 / flen=手書き並び+Memo尺",
+    )
+    parser.add_argument(
+        "--va-source",
+        choices=("auto", "analyze", "condition"),
+        default="auto",
+        help="VA: analyze=旧XLM-R / condition=jp_condition / auto=ckptあればcondition",
+    )
     args = parser.parse_args()
 
     if args.list_templates:
@@ -596,6 +589,7 @@ def main() -> None:
         seed=args.seed,
         sample=not args.prior_argmax,
         temperature=args.prior_temperature,
+        va_source=args.va_source,
     )
     home_mode = _resolve_home_mode(params.progression, params.mode or None)
     print(
@@ -612,7 +606,9 @@ def main() -> None:
         va=params.va,
         bpm=params.bpm,
         song_energy=params.energy,
+        form_source=args.form_source,
     )
+    print(f"[form:{args.form_source}] {form.describe()}", flush=True)
     generate_form(
         progression=params.progression,
         key=params.key,
@@ -624,23 +620,17 @@ def main() -> None:
         va=params.va,
         checkpoint=args.checkpoint,
         lead_checkpoint=args.lead_ckpt,
+        lead_dur_vel_checkpoint=args.lead_dur_vel_ckpt,
         bass_checkpoint=args.bass_ckpt,
         drum_checkpoint=args.drum_ckpt,
         output=args.output,
         guitar_program=args.guitar_program,
         seed=args.seed,
         temperature=args.temperature,
-        chord_peak_decode=args.chord_peak_decode,
         onset_segment_ticks=args.onset_segment_ticks,
         with_lead=not args.no_lead,
-        harmony_thin_level=args.harmony_thin_level,
-        max_onsets_per_bar=args.max_onsets_per_bar,
-        max_note_duration_ticks=args.max_note_duration_ticks,
-        lead_motif_score=args.lead_motif_score,
-        motif_before_output=args.motif_before_output,
-        lead_onset_th=args.lead_onset_th,
-        lead_sustain_th=args.lead_sustain_th,
         lead_temperature=args.lead_temperature,
+        music_scores=params.music_scores,
     )
 
 
