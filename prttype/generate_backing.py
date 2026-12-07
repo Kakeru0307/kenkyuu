@@ -29,7 +29,7 @@ from inference import (
     predict_patches,
 )
 from util.midi_to_patch import midi_to_patches
-from util.patch_to_midi import patches_to_music, save_music
+from util.patch_to_midi import BACKING_DEFAULT_VELOCITY, patches_to_music, save_music
 from util.progression_input import (
     build_backing_skeleton_music,
     get_progression,
@@ -128,10 +128,13 @@ def generate_backing_music(
                 bpm=float(bpm),
                 onset_th=onset_th,
                 stroke_groove=groove,
+                lead_onset_peak=False,
             )
 
     music = patches_to_music(
-        output_patches, onset_segment_ticks=onset_segment_ticks
+        output_patches,
+        onset_segment_ticks=onset_segment_ticks,
+        default_velocity=BACKING_DEFAULT_VELOCITY,
     )
     music = export_guitar_music(
         remap_tonal_program(music, guitar_program),

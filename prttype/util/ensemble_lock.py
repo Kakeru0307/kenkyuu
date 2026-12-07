@@ -1,4 +1,4 @@
-"""Band lock postprocess: drum grid snap, lead gap placement (no retrain)."""
+"""Band lock postprocess: drum grid snap, bass–kick align (no retrain)."""
 
 from __future__ import annotations
 
@@ -77,61 +77,11 @@ def snap_music_to_grid(
     return music
 
 
-def shift_lead_to_gaps(
-    lead_music: muspy.Music,
-    blocked: set[int],
-    *,
-    collide_window: int = 0,
-    search_radius: int = 2,
-    bars: int | None = None,
-) -> muspy.Music:
-    """伴奏 onset と重なるリードを近傍の空き tick へずらす。"""
-    if not blocked:
-        return lead_music
-    max_t = None if bars is None else max(0, int(bars) * TICKS_PER_BAR - 1)
-    occupied = set(blocked)
-
-    def free(t: int) -> bool:
-        if t < 0:
-            return False
-        if max_t is not None and t > max_t:
-            return False
-        return all(abs(t - b) > collide_window for b in occupied)
-
-    for track in lead_music.tracks:
-        if track.is_drum:
-            continue
-        new_notes: list[muspy.Note] = []
-        for note in sorted(track.notes, key=lambda n: (int(n.time), int(n.pitch))):
-            t = int(note.time)
-            if free(t):
-                occupied.add(t)
-                new_notes.append(note)
-                continue
-            placed = False
-            for d in range(1, search_radius + 1):
-                for cand in (t + d, t - d):
-                    if free(cand):
-                        note.time = cand
-                        occupied.add(cand)
-                        new_notes.append(note)
-                        placed = True
-                        break
-                if placed:
-                    break
-            if not placed:
-                # 空きが無ければそのまま（密度は thin 側）
-                occupied.add(t)
-                new_notes.append(note)
-        track.notes = sorted(new_notes, key=lambda n: (int(n.time), int(n.pitch)))
-    return lead_music
-
-
 def boost_kick_aligned_bass(
     bass_music: muspy.Music,
     kick_times: set[int] | frozenset[int],
     *,
-    velocity: int = 100,
+    velocity: int = 95,
     window: int = 0,
 ) -> muspy.Music:
     """キック同時刻のベースを前に出す。"""
@@ -179,6 +129,5 @@ __all__ = [
     "build_drum_grid",
     "collect_onsets",
     "prune_off_kick_bass",
-    "shift_lead_to_gaps",
     "snap_music_to_grid",
 ]

@@ -109,7 +109,7 @@ def generate_lead_music(
     temperature: float = 1.0,
     blocked_power_onsets: set[int] | frozenset[int] | None = None,
     section_role: str | None = None,
-    lead_onset_peak: bool = False,
+    lead_onset_peak: bool = True,
     min_velocity: int = 1,
     max_onsets_per_bar: int = 6,
     max_note_duration_ticks: int = 8,
@@ -121,8 +121,8 @@ def generate_lead_music(
 ) -> muspy.Music:
     """進行からリードを生成し、muspy.Music を返す（ファイル保存なし）。
 
-    既定は text30_fsbs 系: しきい値デコード + thin_lead（peak/dur_vel なし）。
-    lead_onset_peak: 発音マップの山で発音（新経路）。
+    既定は発音マップの山取り（lead_onset_peak=True）。
+    lead_onset_peak=False で旧しきい値デコードに戻せる。
     min_velocity: これ未満の velocity ノートは捨てる（1 で無効）。
     genre: MUSIC_AXES(6) ベクトル（torch.Tensor / list / None）。genre_proj 付き ckpt 用。
     """

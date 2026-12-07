@@ -31,9 +31,10 @@ _HH = {22, 42, 44, 46}
 _LEGACY_BEAT_TO_FEEL: dict[str, str] = {
     "eight_basic": "straight_8",
     "four_floor": "straight_8",
-    "ballad_sparse": "straight_8",
+    # バラード疎は half（直8に落とすとロックと同ノリになる）
+    "ballad_sparse": "half",
     "tresillo": "straight_8",
-    "reggae": "straight_8",
+    "reggae": "half",
     "metal_double": "straight_16",
     "sixteen_basic": "straight_16",
     "sixteen_funk": "straight_16",

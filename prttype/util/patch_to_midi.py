@@ -14,14 +14,40 @@ from util.midi_to_patch import (
 )
 from util.program_utils import program_for_category
 
+# Lead は onset 自信マップ（基準〜70）。伴奏はノート数が多いので一段下げてリードを前に出す。
 DEFAULT_VELOCITY = 80
+BACKING_DEFAULT_VELOCITY = 55
 DEFAULT_RESOLUTION = 4
+
+
+def _velocity_at(
+    velocity_map: np.ndarray | None,
+    time_in_patch: int,
+    pitch: int,
+    *,
+    default_velocity: int = DEFAULT_VELOCITY,
+) -> int:
+    """velocity_map が (128,128) 0..1 なら MIDI 1..127。無ければ既定。"""
+    fallback = int(default_velocity)
+    if velocity_map is None:
+        return fallback
+    t = int(time_in_patch)
+    p = int(pitch)
+    if t < 0 or t >= velocity_map.shape[0] or p < 0 or p >= velocity_map.shape[1]:
+        return fallback
+    v = float(velocity_map[t, p])
+    if v <= 0.0:
+        return fallback
+    return int(max(1, min(127, round(v * 127.0))))
 
 
 def _extract_notes_from_channel(
     channel: np.ndarray,
     bar_index: int,
     onset_segment_ticks: int = 0,
+    velocity_map: np.ndarray | None = None,
+    *,
+    default_velocity: int = DEFAULT_VELOCITY,
 ) -> list[muspy.Note]:
     """channel: (128, 128) time x pitch with values 0/1/2.
 
@@ -73,7 +99,12 @@ def _extract_notes_from_channel(
                         muspy.Note(
                             time=start_tick + note_start,
                             pitch=pitch,
-                            velocity=DEFAULT_VELOCITY,
+                            velocity=_velocity_at(
+                                velocity_map,
+                                note_start,
+                                pitch,
+                                default_velocity=default_velocity,
+                            ),
                             duration=max(1, duration),
                         )
                     )
@@ -84,7 +115,12 @@ def _extract_notes_from_channel(
                         muspy.Note(
                             time=start_tick + blob_start,
                             pitch=pitch,
-                            velocity=DEFAULT_VELOCITY,
+                            velocity=_velocity_at(
+                                velocity_map,
+                                blob_start,
+                                pitch,
+                                default_velocity=default_velocity,
+                            ),
                             duration=max(1, blob_end - blob_start),
                         )
                     )
@@ -96,7 +132,12 @@ def _extract_notes_from_channel(
                             muspy.Note(
                                 time=start_tick + pos,
                                 pitch=pitch,
-                                velocity=DEFAULT_VELOCITY,
+                                velocity=_velocity_at(
+                                    velocity_map,
+                                    pos,
+                                    pitch,
+                                    default_velocity=default_velocity,
+                                ),
                                 duration=max(1, chunk_end - pos),
                             )
                         )
@@ -170,6 +211,8 @@ def tonal_chw_to_tracks(
     bar_index: int,
     *,
     onset_segment_ticks: int = 0,
+    velocity_map: np.ndarray | None = None,
+    default_velocity: int = DEFAULT_VELOCITY,
 ) -> list[muspy.Track]:
     """(11, 128, 128) -> muspy tracks grouped by category."""
     if tonal_chw.ndim == 3 and tonal_chw.shape[0] == NUM_CATEGORIES:
@@ -183,6 +226,8 @@ def tonal_chw_to_tracks(
             pianoroll[:, :, category],
             bar_index,
             onset_segment_ticks=onset_segment_ticks,
+            velocity_map=velocity_map,
+            default_velocity=default_velocity,
         )
         if not channel_notes:
             continue
@@ -202,6 +247,7 @@ def drum_chw_to_track(
     bar_index: int,
     *,
     onset_segment_ticks: int = 0,
+    velocity_map: np.ndarray | None = None,
 ) -> muspy.Track | None:
     if drum_chw.ndim == 3:
         channel = drum_chw[0]
@@ -212,6 +258,7 @@ def drum_chw_to_track(
         channel,
         bar_index,
         onset_segment_ticks=onset_segment_ticks,
+        velocity_map=velocity_map,
     )
     if not notes:
         return None
@@ -226,6 +273,7 @@ def patches_to_music(
     *,
     from_normalized: bool = False,
     onset_segment_ticks: int = 0,
+    default_velocity: int = DEFAULT_VELOCITY,
 ) -> muspy.Music:
     track_map: dict[int, muspy.Track] = {}
     drum_track: muspy.Track | None = None
@@ -241,6 +289,8 @@ def patches_to_music(
             tonal,
             patch.bar_index,
             onset_segment_ticks=onset_segment_ticks,
+            velocity_map=getattr(patch, "velocity", None),
+            default_velocity=default_velocity,
         ):
             key = track.program
             if key not in track_map:
@@ -253,6 +303,7 @@ def patches_to_music(
             drum,
             patch.bar_index,
             onset_segment_ticks=onset_segment_ticks,
+            velocity_map=getattr(patch, "velocity", None),
         )
         if drum_part is not None:
             if drum_track is None:

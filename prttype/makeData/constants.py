@@ -38,6 +38,7 @@ CHORD_INTERVALS: dict[str, list[int]] = {
     "min": [0, 3, 7],
     "7": [0, 4, 7, 10],
     "m7": [0, 3, 7, 10],
+    "dim": [0, 3, 6],
 }
 
 SCALE_MODES = ("major", "natural_minor")

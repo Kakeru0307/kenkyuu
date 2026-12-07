@@ -4,20 +4,32 @@ from __future__ import annotations
 
 import muspy
 
-# GM: Electric Guitar (clean) → program // 8 == 3
+# GM: Acoustic Guitar (steel) / Electric clean / overdrive / distortion
+GUITAR_ACOUSTIC_STEEL = 25
 GUITAR_PROGRAM = 27
 GUITAR_OVERDRIVE_PROGRAM = 29
 GUITAR_DISTORTION_PROGRAM = 30
 
 GUITAR_PROGRAM_NAMES: dict[int, str] = {
+    25: "Acoustic Guitar (steel)",
     27: "Electric Guitar (clean)",
     29: "Overdriven Guitar",
     30: "Distortion Guitar",
 }
 
-# ギター音域フィルタ（推論後）。制限なし（モデル出力を通す）
-GUITAR_PITCH_MIN = 0
-GUITAR_PITCH_MAX = 127
+
+def guitar_program_for_energy(energy: str) -> int:
+    """曲 energy → ギター GM program（ゆったり=アコギ、速い=歪み）。"""
+    e = str(energy or "mid").strip().lower()
+    if e == "low":
+        return GUITAR_ACOUSTIC_STEEL
+    if e == "high":
+        return GUITAR_OVERDRIVE_PROGRAM
+    return GUITAR_PROGRAM
+
+# ギター音域フィルタ（推論後）。E2〜高音弦22フレット付近
+GUITAR_PITCH_MIN = 40
+GUITAR_PITCH_MAX = 86
 
 # GM Electric Bass (finger) → program // 8 == 4
 BASS_PROGRAM = 33

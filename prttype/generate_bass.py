@@ -1,25 +1,21 @@
 """ベース MIDI を生成する。
 
-流れ: 進行骨格 → bass CVAE（cat4）→ ルートなぞり後処理 → Bass トラック。
-kick_times がある場合、キック時刻にルートを補強し（上限超過時は非キックを間引き）、
-キック軸へ密度を寄せる。
+流れ: 進行骨格 → bass_event CVAE（out=4）→ decode_bass_tensor → Bass トラック。
+ルート強制・キック合わせ等の後処理はしない（学習表現をそのまま出す）。
 """
 
 from __future__ import annotations
 
 import argparse
 import tempfile
-from collections import defaultdict
 from pathlib import Path
 from typing import Any, Literal
 
 import muspy
 
 from util.checkpoint_paths import resolve_part_checkpoint
-from inference import MIDI_DIR, load_model, predict_patches
-from makeData.bass import BASS_DENSITY, max_onsets_for_energy, root_in_bass_range
-from makeData.constants import BASS_PROGRAM, BEAT_TICKS, TICKS_PER_BAR
-from makeData.progressions import resolve_progression_chords
+from inference import MIDI_DIR, load_model, predict_bass_patches
+from makeData.constants import BASS_PROGRAM
 from util.midi_to_patch import midi_to_patches
 from util.patch_to_midi import patches_to_music, save_music
 from util.progression_input import build_backing_skeleton_music, get_progression
@@ -32,8 +28,8 @@ DEFAULT_PRIOR_CHECKPOINT = DEFAULT_PRIOR_CKPT
 
 EnergyLevel = Literal["low", "mid", "high"]
 
-# 間引き優先: 強拍ほど残す（同点は velocity）
-_BEAT_PRIORITY = {0: 0, 8: 1, 4: 2, 12: 3}
+# GM: finger=33 pick=34 fretless=35 slap=36
+_TECH_TO_PROGRAM = (33, 34, 35, 36)
 
 
 def _apply_tempo(music: muspy.Music, bpm: float) -> muspy.Music:
@@ -49,171 +45,60 @@ def _name_bass_track(music: muspy.Music, program: int) -> muspy.Music:
     return music
 
 
-def _bass_track(music: muspy.Music) -> muspy.Track | None:
-    for track in music.tracks:
-        if not track.is_drum:
-            return track
-    return None
-
-
-def _root_for_bar(
-    chords: list[tuple[str, str]],
-    bar: int,
-    bars_per_chord: int,
+def resolve_bass_program(
+    genre: Any | None = None,
+    energy: EnergyLevel = "mid",
 ) -> int:
-    bpc = max(1, int(bars_per_chord))
-    slot = (bar // bpc) % len(chords)
-    return root_in_bass_range(chords[slot][0])
+    """曲通しで使う GM bass program（区間で変えると merge が二重 Bass になる）。"""
+    if energy not in ("low", "mid", "high"):
+        energy = "mid"
+    return int(_TECH_TO_PROGRAM[_bass_technique_index(genre, energy)])
 
 
-def snap_bass_to_roots(
-    music: muspy.Music,
-    *,
-    progression: str,
-    key: str,
-    bars: int,
-    bars_per_chord: int = 1,
-    energy: EnergyLevel = "mid",
-) -> muspy.Music:
-    """ピッチをコードルートへ、四分グリッド・小節上限に揃える。"""
-    track = _bass_track(music)
-    if track is None or not track.notes:
-        return music
+def _bass_technique_index(genre: Any | None, energy: EnergyLevel) -> int:
+    """technique one-hot: 0 finger / 1 pick / 2 fretless / 3 slap。"""
+    scores: dict[str, float] = {}
+    if genre is not None:
+        try:
+            import torch
+            from data.music_condition.axis_tag_map import MUSIC_AXES
 
-    spec = get_progression(progression)
-    chords = resolve_progression_chords(spec, key)
-    max_onsets = max_onsets_for_energy(energy)
-
-    # 1) 四分スナップ + 同時刻は velocity 優先で1音
-    by_time: dict[int, muspy.Note] = {}
-    for note in track.notes:
-        t4 = (int(note.time) // BEAT_TICKS) * BEAT_TICKS
-        bar = t4 // TICKS_PER_BAR
-        if bar < 0 or bar >= bars:
-            continue
-        root = _root_for_bar(chords, bar, bars_per_chord)
-        cand = muspy.Note(
-            time=t4,
-            pitch=root,
-            duration=BEAT_TICKS,
-            velocity=int(note.velocity),
-        )
-        prev = by_time.get(t4)
-        if prev is None or int(cand.velocity) >= int(prev.velocity):
-            by_time[t4] = cand
-
-    # 2) 小節上限で間引き
-    by_bar: dict[int, list[muspy.Note]] = defaultdict(list)
-    for t, note in by_time.items():
-        by_bar[t // TICKS_PER_BAR].append(note)
-
-    kept: list[muspy.Note] = []
-    for bar in range(bars):
-        notes = by_bar.get(bar, [])
-        if not notes:
-            continue
-        if len(notes) > max_onsets:
-            notes = sorted(
-                notes,
-                key=lambda n: (
-                    _BEAT_PRIORITY.get(int(n.time) % TICKS_PER_BAR, 9),
-                    -int(n.velocity),
-                    int(n.time),
-                ),
-            )[:max_onsets]
-        kept.extend(sorted(notes, key=lambda n: int(n.time)))
-
-    # 3) 次ノート直前で duration を切る（常に ≤4）
-    kept.sort(key=lambda n: int(n.time))
-    for i, note in enumerate(kept):
-        end = int(note.time) + BEAT_TICKS
-        if i + 1 < len(kept):
-            end = min(end, int(kept[i + 1].time))
-        note.duration = max(1, end - int(note.time))
-        # 仕様: 音価は4。次が近いときだけ短くする
-        if note.duration > BEAT_TICKS:
-            note.duration = BEAT_TICKS
-
-    track.notes = kept
-    return music
+            g = (
+                genre.detach().cpu().flatten().tolist()
+                if isinstance(genre, torch.Tensor)
+                else list(genre)
+            )
+            for i, name in enumerate(MUSIC_AXES):
+                if i < len(g):
+                    scores[str(name)] = float(g[i])
+        except Exception:
+            scores = {}
+    rockish = float(scores.get("rock", 0.0) + scores.get("metal", 0.0))
+    soft = float(scores.get("ballad", 0.0) + scores.get("classical", 0.0))
+    if rockish >= 0.45 and rockish >= soft:
+        return 3 if energy == "high" else 1
+    if soft >= 0.4:
+        return 2
+    return 2
 
 
-def _reinforce_kick_roots(
-    music: muspy.Music,
-    *,
-    progression: str,
-    key: str,
-    bars: int,
-    bars_per_chord: int,
-    kick_times: set[int] | frozenset[int],
-    energy: EnergyLevel = "mid",
-    strict: bool = True,
-) -> muspy.Music:
-    """キック時刻にベースルートが無い場合、追加する。
+def _bass_cond_vec(genre: Any | None, technique_idx: int):
+    """genre(6)+technique(4) → 10次元。"""
+    import torch
+    from data.music_condition.axis_tag_map import MUSIC_AXES
 
-    strict=True のとき、小節上限超過なら非キック音を1つ落としてキックを優先する。
-    """
-    if not kick_times:
-        return music
-    spec = get_progression(progression)
-    chords = resolve_progression_chords(spec, key)
-    bpc = max(1, bars_per_chord)
-    max_onsets = max_onsets_for_energy(energy)
-    kick_q = {(int(t) // BEAT_TICKS) * BEAT_TICKS for t in kick_times}
-
-    bass_track = _bass_track(music)
-    if bass_track is None:
-        bass_track = muspy.Track(program=BASS_PROGRAM, is_drum=False, name="Bass")
-        music.tracks.append(bass_track)
-
-    existing = {int(n.time) for n in bass_track.notes}
-    bar_counts: dict[int, int] = defaultdict(int)
-    for n in bass_track.notes:
-        bar_counts[int(n.time) // TICKS_PER_BAR] += 1
-
-    def _drop_non_kick_in_bar(bar: int) -> bool:
-        candidates = [
-            n
-            for n in bass_track.notes
-            if int(n.time) // TICKS_PER_BAR == bar
-            and (int(n.time) // BEAT_TICKS) * BEAT_TICKS not in kick_q
-        ]
-        if not candidates:
-            return False
-        # 弱拍・低 velocity から落とす
-        victims = sorted(
-            candidates,
-            key=lambda n: (
-                _BEAT_PRIORITY.get(int(n.time) % TICKS_PER_BAR, 9),
-                int(n.velocity),
-            ),
-            reverse=True,
-        )
-        victim = victims[0]
-        bass_track.notes.remove(victim)
-        existing.discard(int(victim.time))
-        bar_counts[bar] = max(0, bar_counts[bar] - 1)
-        return True
-
-    for t in sorted(kick_times):
-        t4 = (int(t) // BEAT_TICKS) * BEAT_TICKS
-        if t4 in existing:
-            continue
-        bar = t4 // TICKS_PER_BAR
-        if bar < 0 or bar >= bars:
-            continue
-        if bar_counts[bar] >= max_onsets:
-            if not (strict and _drop_non_kick_in_bar(bar)):
-                continue
-        slot = (bar // bpc) % len(chords)
-        root = root_in_bass_range(chords[slot][0])
-        existing.add(t4)
-        bar_counts[bar] += 1
-        bass_track.append(
-            muspy.Note(time=t4, pitch=root, duration=BEAT_TICKS, velocity=80)
-        )
-    bass_track.notes = sorted(bass_track.notes, key=lambda n: (n.time, n.pitch))
-    return music
+    g = torch.zeros(len(MUSIC_AXES), dtype=torch.float32)
+    if genre is not None:
+        if isinstance(genre, torch.Tensor):
+            src = genre.detach().cpu().flatten().to(dtype=torch.float32)
+        else:
+            src = torch.tensor(list(genre), dtype=torch.float32).flatten()
+        n = min(int(g.numel()), int(src.numel()))
+        if n > 0:
+            g[:n] = src[:n]
+    tech = torch.zeros(4, dtype=torch.float32)
+    tech[int(max(0, min(3, technique_idx)))] = 1.0
+    return torch.cat([g, tech], dim=0)
 
 
 def generate_bass_music(
@@ -224,21 +109,31 @@ def generate_bass_music(
     bpm: float = 120.0,
     bars_per_chord: int = 1,
     checkpoint: Path = DEFAULT_CHECKPOINT,
-    bass_program: int = BASS_PROGRAM,
+    bass_program: int | None = None,
     identity: bool = False,
-    onset_th: float = 0.38,
+    onset_th: float = 0.35,
     energy: EnergyLevel = "mid",
-    kick_times: set[int] | frozenset[int] | None = None,
+    kick_times: set[int] | frozenset[int] | None = None,  # 互換のため残す（未使用）
+    genre: Any | None = None,
     model: Any | None = None,
     device: Any | None = None,
 ) -> muspy.Music:
-    """進行からベースを生成し、muspy.Music を返す。"""
+    """進行からベースを生成し、muspy.Music を返す。
+
+    bass_event（out=4）は decode_bass_tensor の正規経路。後処理なし。
+    """
+    del kick_times  # 明示的に未使用
     ckpt = Path(checkpoint)
     if not identity and not ckpt.is_file():
         raise FileNotFoundError(f"bass checkpoint がありません: {ckpt}")
 
-    if energy not in BASS_DENSITY:
+    if energy not in ("low", "mid", "high"):
         energy = "mid"
+
+    tech_idx = _bass_technique_index(genre, energy)
+    resolved_program = int(BASS_PROGRAM if bass_program is None else bass_program)
+    if bass_program is None:
+        resolved_program = int(_TECH_TO_PROGRAM[tech_idx])
 
     spec = get_progression(progression)
     bpc = max(1, int(bars_per_chord))
@@ -267,43 +162,27 @@ def generate_bass_music(
             if model is None or device is None:
                 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 model = load_model(ckpt, device)
-            output_patches = predict_patches(
+            bass_cond = _bass_cond_vec(genre, tech_idx)
+            gd = int(getattr(model, "genre_dim", 0) or 0)
+            if gd == int(bass_cond.numel()):
+                genre_arg = bass_cond
+            elif gd == 6:
+                genre_arg = bass_cond[:6]
+            else:
+                genre_arg = None
+            output_patches = predict_bass_patches(
                 model,
                 patches,
                 device,
-                input_mode="downbeat_chord",
-                guitar_only=False,
-                bass_only=True,
-                onset_th=onset_th,
+                input_mode="bass_root",  # event4: 進行→cat4 ルート骨格（学習と同形）
+                onset_th=float(onset_th),
                 bpm=float(bpm),
+                genre=genre_arg,
             )
 
-    music = patches_to_music(output_patches, onset_segment_ticks=BEAT_TICKS)
-    music = remap_tonal_program(music, bass_program)
-    music = _name_bass_track(music, bass_program)
-    music = snap_bass_to_roots(
-        music,
-        progression=progression,
-        key=key,
-        bars=bars,
-        bars_per_chord=bpc,
-        energy=energy,
-    )
-    if kick_times:
-        from util.ensemble_lock import boost_kick_aligned_bass, prune_off_kick_bass
-
-        music = _reinforce_kick_roots(
-            music,
-            progression=progression,
-            key=key,
-            bars=bars,
-            bars_per_chord=bpc,
-            kick_times=kick_times,
-            energy=energy,
-            strict=True,
-        )
-        music = prune_off_kick_bass(music, kick_times, keep_beat_ticks=True)
-        music = boost_kick_aligned_bass(music, kick_times, velocity=95, window=0)
+    music = patches_to_music(output_patches, onset_segment_ticks=0)
+    music = remap_tonal_program(music, resolved_program)
+    music = _name_bass_track(music, resolved_program)
     music = _apply_tempo(music, bpm)
     return music
 
@@ -318,7 +197,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--bass-program", type=int, default=BASS_PROGRAM)
-    parser.add_argument("--onset-th", type=float, default=0.38)
+    parser.add_argument("--onset-th", type=float, default=0.35)
     args = parser.parse_args()
 
     params = resolve_structure_params(
@@ -334,7 +213,7 @@ def main() -> None:
         f"mode={params.mode} bars_per_chord={params.bars_per_chord}"
     )
 
-    energy: EnergyLevel = params.energy if params.energy in BASS_DENSITY else "mid"
+    energy: EnergyLevel = params.energy if params.energy in ("low", "mid", "high") else "mid"
     music = generate_bass_music(
         progression=params.progression,
         key=params.key,

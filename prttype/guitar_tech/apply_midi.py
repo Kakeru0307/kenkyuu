@@ -204,8 +204,12 @@ def assign_labels_for_midi(
     render: bool = True,
     out_path: Path | None = None,
     instrument_name: str | None = None,
+    keep_velocity: bool = False,
 ) -> tuple[list[NoteLabel], Path | None]:
-    """Label authority API: note-level tech + vel on one track; other tracks kept."""
+    """Label authority API: note-level tech + vel on one track; other tracks kept.
+
+    keep_velocity=True のとき vel_scale を常に 1.0（生成側の velocity を維持）。
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt = checkpoint or (CHECKPOINT_DIR / "guitar_tech_apply_last.pt")
     if not Path(ckpt).is_file():
@@ -268,6 +272,15 @@ def assign_labels_for_midi(
                 none_bias=none_bias,
                 allowed_techs=allowed,
             )
+        if keep_velocity:
+            labels = [
+                NoteLabel(
+                    lb.note_index,
+                    lb.tech,
+                    {**(lb.params or {}), "vel_scale": 1.0},
+                )
+                for lb in labels
+            ]
         all_labels.extend(labels)
         if render:
             rendered = render_target(
@@ -359,6 +372,7 @@ def apply_techniques_to_midi(
     top_voice: bool = True,
     role: str = "lead",
     instrument_name: str | None = None,
+    keep_velocity: bool = False,
 ) -> Path:
     del program  # per-track program kept from source instrument
     out = Path(out_path) if out_path else (
@@ -374,6 +388,7 @@ def apply_techniques_to_midi(
         render=True,
         out_path=out,
         instrument_name=instrument_name,
+        keep_velocity=keep_velocity,
     )
     assert written is not None
     meta_path = written.with_suffix(".json")

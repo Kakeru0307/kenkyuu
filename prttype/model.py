@@ -364,6 +364,9 @@ class FiLMCVAEUNet(nn.Module):
         g = genre.to(device=z.device, dtype=z.dtype)
         if g.dim() == 1:
             g = g.unsqueeze(0)
+        # 次元不一致（旧ckpt／誤配線）は黙ってスキップ
+        if int(g.shape[-1]) != int(self.genre_dim):
+            return z
         return z + self.genre_proj(g)
 
     def forward(

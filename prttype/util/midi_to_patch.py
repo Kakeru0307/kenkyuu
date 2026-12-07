@@ -19,6 +19,8 @@ class MidiPatch:
     tonal: np.ndarray
     drum: np.ndarray
     bar_index: int
+    # 任意: (128, 128) time x pitch、0..1。onset セルの強弱（vel_head）
+    velocity: np.ndarray | None = None
 
     @property
     def tonal_chw(self) -> np.ndarray:
@@ -106,16 +108,25 @@ def _render_drum_patch(drum_notes: np.ndarray, bar_index: int) -> np.ndarray:
 
 
 def midi_to_patches(midi_path: str | Path) -> list[MidiPatch]:
+    """MIDI → 8小節パッチ（非重複・stride=PATCH_BARS）。
+
+    旧実装は hop=1 のスライド窓＋ ``(end//16)+1`` で、
+    8小節でも patches:2、長尺では重ね書きでリード複音化するバグがあった。
+    """
     music = muspy.read_midi(midi_path).adjust_resolution(4)
     tonal_notes = _collect_tonal_notes(music)
     drum_notes = _collect_drum_notes(music)
 
-    end_time = music.get_end_time()
-    bar_num = (end_time // TICKS_PER_BAR) + 1
-    num_patches = max(0, bar_num - PATCH_BARS + 1)
+    end_time = int(music.get_end_time())
+    if end_time <= 0:
+        return []
+    # 切り上げ小節数（終端ぴったり 128tick=8小節 → 8。旧 +1 は過剰）
+    bar_num = (end_time + TICKS_PER_BAR - 1) // TICKS_PER_BAR
+    num_patches = (bar_num + PATCH_BARS - 1) // PATCH_BARS
 
     patches: list[MidiPatch] = []
-    for bar_index in range(num_patches):
+    for i in range(num_patches):
+        bar_index = i * PATCH_BARS
         tonal = _render_tonal_patch(tonal_notes, bar_index)
         drum = _render_drum_patch(drum_notes, bar_index)
         patches.append(MidiPatch(tonal=tonal, drum=drum, bar_index=bar_index))
@@ -152,239 +163,136 @@ def denormalize_pianoroll_inference(
     return quantized
 
 
-def find_temporal_peaks(
-    values: np.ndarray,
+# lead 山取り強弱: 基準 MIDI 70、onset 自信で上下（decode 側）
+LEAD_VEL_BASE = 70
+LEAD_VEL_MIN = 50
+LEAD_VEL_MAX = 100
+LEAD_VEL_SCORE_REF = 0.55
+LEAD_VEL_HALF_RANGE = 30
+
+
+def lead_velocity_map_from_onset_confidence(
+    output_chw: np.ndarray,
+    onset_map: np.ndarray,
     *,
-    relative_threshold: float = 0.2,
-    min_distance: int = 2,
-    relative_prominence: float = 0.01,
-    rise_relative: float = 0.04,
-) -> list[int]:
-    """1次元 envelope から局所ピーク／立ち上がりを検出する。
+    category: int,
+    base: int = LEAD_VEL_BASE,
+    vel_min: int = LEAD_VEL_MIN,
+    vel_max: int = LEAD_VEL_MAX,
+    half_range: int = LEAD_VEL_HALF_RANGE,
+) -> np.ndarray:
+    """発音セルに onset 自信→velocity(0..1)。基準 base、パッチ内相対で ±half_range。
 
-    固定グリッドへスナップせず、モデル出力の山と立ち上がりを onset 候補にする。
-    U-Net 出力は平坦寄りになりやすいので、局所最大に加えて正の差分ピークも採る。
-    それでも候補が無ければ空リストを返し、呼び出し側で従来デコードへフォールバックする。
+    山取り後の onset は絶対値が高く寄りがちなので、パッチ内 min–max で伸ばして
+    基準の上下に振る。patch_to_midi は map*127 するので MIDI/127 を書く。
     """
-    signal = np.nan_to_num(
-        np.asarray(values, dtype=np.float32),
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    )
-    if signal.ndim != 1:
-        raise ValueError(f"values must be 1-D, got shape={signal.shape}")
-    if signal.size == 0:
-        return []
-
-    peak_max = float(signal.max())
-    if peak_max <= 0.0:
-        return []
-
-    threshold = peak_max * float(relative_threshold)
-    prominence_th = peak_max * float(relative_prominence)
-    rise_th = peak_max * float(rise_relative)
-    radius = max(1, int(min_distance))
-    candidates: list[int] = []
-
-    for tick, value in enumerate(signal):
-        value_f = float(value)
-        if value_f < threshold:
-            continue
-        left = float(signal[tick - 1]) if tick > 0 else float("-inf")
-        right = (
-            float(signal[tick + 1])
-            if tick + 1 < signal.size
-            else float("-inf")
-        )
-        is_local_max = value_f >= left and value_f >= right and (
-            value_f > left or value_f > right
-        )
-        rise = value_f - left if np.isfinite(left) else value_f
-        is_rise = rise >= rise_th and value_f >= right
-
-        if not (is_local_max or is_rise):
-            continue
-
-        left_min = (
-            float(signal[max(0, tick - radius) : tick + 1].min())
-            if tick > 0
-            else 0.0
-        )
-        right_min = (
-            float(signal[tick : min(signal.size, tick + radius + 1)].min())
-            if tick + 1 < signal.size
-            else 0.0
-        )
-        prominence = value_f - max(left_min, right_min)
-        if is_rise or prominence >= prominence_th:
-            candidates.append(tick)
-
-    # 強いピークを優先する non-maximum suppression。
-    selected: list[int] = []
-    for tick in sorted(candidates, key=lambda t: float(signal[t]), reverse=True):
-        if all(abs(tick - other) >= radius for other in selected):
-            selected.append(tick)
-    return sorted(selected)
-
-
-def densify_onsets_on_plateau(
-    envelope: np.ndarray,
-    onsets: list[int],
-    *,
-    relative_threshold: float = 0.2,
-    min_distance: int = 2,
-) -> list[int]:
-    """活性帯が続く平坦領域に、局所最大ベースの onset を補充する。
-
-    ピーク検出だけでは平坦な U-Net 出力で疎になりすぎるため、
-    envelope が閾値以上の区間だけを歩き、各 ``min_distance`` 窓で
-    既存ピークまたは argmax を共通 onset にする。
-    """
-    signal = np.asarray(envelope, dtype=np.float32)
-    if signal.size == 0:
-        return []
-
-    peak_max = float(signal.max())
-    if peak_max <= 0.0:
-        return sorted(onsets)
-
-    active = signal >= peak_max * float(relative_threshold)
-    radius = max(1, int(min_distance))
-    chosen: set[int] = set(int(t) for t in onsets if 0 <= int(t) < signal.size)
-
-    tick = 0
-    while tick < signal.size:
-        if not bool(active[tick]):
-            tick += 1
-            continue
-        run_end = tick
-        while run_end < signal.size and bool(active[run_end]):
-            run_end += 1
-
-        pos = tick
-        while pos < run_end:
-            window_end = min(pos + radius, run_end)
-            existing = [t for t in chosen if pos <= t < window_end]
-            if existing:
-                pick = min(existing)
+    cat = np.asarray(output_chw[int(category)], dtype=np.int32)
+    onset = np.asarray(onset_map, dtype=np.float32)
+    if onset.ndim == 3:
+        onset = onset[0]
+    n_ticks, n_pitches = cat.shape
+    vel = np.zeros((n_ticks, n_pitches), dtype=np.float32)
+    cells: list[tuple[int, int, float]] = []
+    for t in range(n_ticks):
+        for p in range(n_pitches):
+            if int(cat[t, p]) != 1:
+                continue
+            if onset.shape == cat.shape:
+                score = float(onset[t].max())
             else:
-                local = signal[pos:window_end]
-                pick = pos + int(np.argmax(local))
-                chosen.add(pick)
-            pos = pick + radius
-        tick = run_end
+                score = float(LEAD_VEL_SCORE_REF)
+            cells.append((t, p, score))
+    if not cells:
+        return vel
+    scores = [s for _, _, s in cells]
+    lo_s = float(min(scores))
+    hi_s = float(max(scores))
+    lo = max(1, int(vel_min))
+    hi = min(127, int(vel_max))
+    mid = int(base)
+    span = max(1, int(half_range))
+    for t, p, score in cells:
+        if hi_s - lo_s < 1e-6:
+            midi_i = mid
+        else:
+            unit = (score - lo_s) / (hi_s - lo_s)  # 0..1
+            midi_i = int(round(mid + (unit - 0.5) * 2.0 * span))
+        midi_i = int(max(lo, min(hi, midi_i)))
+        vel[t, p] = float(midi_i) / 127.0
+    return vel
 
-    return sorted(chosen)
-
-
-def decode_chord_peak_pianoroll(
-    values: np.ndarray,
+def decode_lead_onset_peak_pianoroll(
+    raw_chw: np.ndarray,
+    onset_map: np.ndarray,
     *,
     category: int,
     pitch_min: int,
     pitch_max: int,
-    onset_th: float = 0.3,
-    peak_relative_threshold: float = 0.2,
-    peak_min_distance: int = 2,
-    peak_relative_prominence: float = 0.01,
-    peak_rise_relative: float = 0.04,
-    max_voices: int = 6,
-    release_ratio: float = 0.55,
-    release_gap_ticks: int = 1,
-    minimum_peaks: int | None = None,
-) -> np.ndarray | None:
-    """連続 CHW 出力を、コード共通 onset の 0/1/2 ロールへ変換する。
+    dur_map: np.ndarray | None = None,
+    max_dur_ticks: int = 32,
+    peak_rel_floor: float = 0.90,
+    onset_floor: float = 0.0,
+) -> np.ndarray:
+    """リード用: 発音は時刻方向1本の山、音高は soft、長さは dur（次の山までで切る）。
 
-    指定音域の上位 ``max_voices`` 個を足した時間 envelope から共通 onset
-    を検出する（B: ピーク／立ち上がり／活性帯の局所最大、C: 複数 pitch 共有）。
-    各 onset ではその近傍で ``onset_th`` 以上のピッチだけを採用し、次の共通
-    onset または活性低下までを sustain (2) とする。次の onset との間には
-    ``release_gap_ticks`` 分の無音を残し、打ち直しが被って聞こえるのを防ぐ。
-
-    意味のあるピーク／ノートを作れない場合は ``None`` を返す。
-    ``minimum_peaks`` 未指定時はパッチ内で最低 4 個を要求する。
+    音高ごとに山を取るとほぼ毎グリッド発音になるため、onset を音高方向に max で潰してから山を取る。
+    弱い山 = パッチ内の最大山に対する相対高さ peak_rel_floor 未満、または onset_floor 未満。
+    既定 0.90（旧 0.95 より少し緩い）。
     """
-    raw = np.nan_to_num(
-        np.asarray(values, dtype=np.float32),
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    )
-    if raw.ndim != 3:
-        raise ValueError(f"values must be CHW, got shape={raw.shape}")
-    if not 0 <= category < raw.shape[0]:
-        raise ValueError(f"category out of range: {category}")
-
+    if raw_chw.ndim != 3:
+        raise ValueError(f"raw_chw must be (C,T,P), got {raw_chw.shape}")
+    cat = np.asarray(raw_chw[int(category)], dtype=np.float32)
+    onset = np.asarray(onset_map, dtype=np.float32)
+    if onset.ndim == 3:
+        onset = onset[0]
+    if onset.shape != cat.shape:
+        raise ValueError(f"onset_map shape {onset.shape} != cat {cat.shape}")
+    n_ticks, n_pitches = cat.shape
     lo = max(0, int(pitch_min))
-    hi = min(raw.shape[2] - 1, int(pitch_max))
-    if lo > hi:
-        raise ValueError(f"invalid pitch range: {pitch_min}-{pitch_max}")
+    hi = min(n_pitches - 1, int(pitch_max))
+    out = np.zeros_like(raw_chw, dtype=np.int32)
+    if lo > hi or n_ticks == 0:
+        return out
 
-    roll = np.clip(raw[category, :, lo : hi + 1], 0.0, None)
-    voice_count = max(1, min(int(max_voices), roll.shape[1]))
-    if voice_count < roll.shape[1]:
-        top = np.partition(roll, -voice_count, axis=1)[:, -voice_count:]
-    else:
-        top = roll
-    envelope = top.sum(axis=1)
-    onsets = find_temporal_peaks(
-        envelope,
-        relative_threshold=peak_relative_threshold,
-        min_distance=peak_min_distance,
-        relative_prominence=peak_relative_prominence,
-        rise_relative=peak_rise_relative,
-    )
-    onsets = densify_onsets_on_plateau(
-        envelope,
-        onsets,
-        relative_threshold=peak_relative_threshold,
-        min_distance=peak_min_distance,
-    )
-    required_peaks = (
-        max(4, raw.shape[1] // (TICKS_PER_BAR * 2))
-        if minimum_peaks is None
-        else max(1, int(minimum_peaks))
-    )
-    if len(onsets) < required_peaks:
-        return None
+    dur = None
+    if dur_map is not None:
+        dur = np.asarray(dur_map, dtype=np.float32)
+        if dur.ndim == 3:
+            dur = dur[0]
+        if dur.shape != cat.shape:
+            raise ValueError(f"dur_map shape {dur.shape} != cat {cat.shape}")
+    max_d = max(1, int(max_dur_ticks))
+    rel = max(0.0, float(peak_rel_floor))
 
-    quantized = np.zeros_like(raw, dtype=np.int32)
-    emitted = 0
-    for onset_index, onset in enumerate(onsets):
-        next_onset = (
-            onsets[onset_index + 1]
-            if onset_index + 1 < len(onsets)
-            else raw.shape[1]
-        )
-        window_start = max(0, onset - 1)
-        window_end = min(raw.shape[1], onset + 2)
-        local_strength = roll[window_start:window_end].max(axis=0)
-        active_local = np.flatnonzero(local_strength >= float(onset_th))
-        if active_local.size == 0:
-            continue
+    # 時刻方向の1本: 音高 max。山 = 左より大 & 右以上 & 正。
+    env = onset[:, lo : hi + 1].max(axis=1)
+    candidates: list[tuple[float, int]] = []
+    for t in range(n_ticks):
+        v = float(env[t])
+        left = float(env[t - 1]) if t > 0 else -1.0
+        right = float(env[t + 1]) if t + 1 < n_ticks else -1.0
+        if v > left and v >= right and v > 0.0:
+            candidates.append((v, t))
+    if not candidates:
+        return out
 
-        if active_local.size > max_voices:
-            strongest = np.argsort(local_strength[active_local])[-max_voices:]
-            active_local = active_local[strongest]
+    peak_max = max(v for v, _ in candidates)
+    floor = max(peak_max * rel, float(onset_floor))
+    peak_times = sorted(t for v, t in candidates if v >= floor)
 
-        for local_pitch in active_local:
-            pitch = lo + int(local_pitch)
-            track = roll[:, int(local_pitch)]
-            quantized[category, onset, pitch] = 1
-
-            release_th = max(
-                float(onset_th) * 0.5,
-                float(local_strength[local_pitch]) * float(release_ratio),
-            )
-            sustain_limit = max(onset + 1, next_onset - max(0, int(release_gap_ticks)))
-            end = onset + 1
-            while end < sustain_limit and float(track[end]) >= release_th:
-                quantized[category, end, pitch] = 2
-                end += 1
-            emitted += 1
-
-    return quantized if emitted else None
+    for i, t in enumerate(peak_times):
+        # 音高は soft（音並び）の強い音高
+        p = int(lo + np.argmax(cat[t, lo : hi + 1]))
+        next_t = peak_times[i + 1] if i + 1 < len(peak_times) else n_ticks
+        if dur is not None:
+            length = max(1, int(round(float(dur[t, p]) * max_d)))
+        else:
+            length = max(1, next_t - t)
+        length = min(length, next_t - t, n_ticks - t)
+        out[int(category), t, p] = 1
+        for dt in range(1, length):
+            out[int(category), t + dt, p] = 2
+    return out
 
 
 def constrain_category_to_input_onsets(

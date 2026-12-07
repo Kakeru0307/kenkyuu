@@ -15,6 +15,7 @@ from util.midi_to_patch import (
     TICKS_PER_BAR,
     constrain_guitar_from_input_onsets,
     decode_lead_onset_peak_pianoroll,
+    lead_velocity_map_from_onset_confidence,
     denormalize_pianoroll_inference,
     filter_pitch_range_chw,
     midi_to_patches,
@@ -25,6 +26,13 @@ from util.patch_to_midi import patches_to_music, save_music
 from util.skeleton import PAIR_MODES, make_input_tonal
 from util.density_cond import midi_tempo_bpm
 from makeData.constants import BASS_PITCH_MAX, BASS_PITCH_MIN, BASS_PROGRAM
+from makeData.event_schema import (
+    BASS_DELTA_CH,
+    BASS_DUR_CH,
+    BASS_EVENT_CHANNELS,
+    BASS_ONSET_CH,
+    BASS_VEL_CH,
+)
 from util.program_utils import (
     GUITAR_OVERDRIVE_PROGRAM,
     GUITAR_PITCH_MAX,
@@ -113,20 +121,25 @@ def load_model(checkpoint_path: Path, device: torch.device) -> torch.nn.Module:
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     state = checkpoint["model_state_dict"]
     genre_dim = int(checkpoint.get("genre_dim", 0) or 0)
-    if checkpoint.get("model_type") == "cvae_film":
-        model = build_cvae(
-            in_channels=int(checkpoint.get("in_channels", 11)),
-            out_channels=int(checkpoint.get("out_channels", 11)),
-            latent_dim=int(checkpoint.get("latent_dim", 16)),
-            use_film=True,
-            genre_dim=genre_dim,
+    if checkpoint.get("model_type") in ("cvae", "cvae_drum", "cvae_film"):
+        # drum_kit 等は use_film=True 学習だが model_type が "cvae" のままのことがある。
+        in_ch = int(checkpoint.get("in_channels", 11))
+        latent_dim = int(checkpoint.get("latent_dim", 16))
+        use_film = (
+            checkpoint.get("model_type") == "cvae_film"
+            or genre_dim > 0
+            or any(k.startswith("genre_proj") for k in state)
         )
-    elif checkpoint.get("model_type") in ("cvae", "cvae_drum"):
+        if not use_film:
+            w = state.get("decoder.encoder.conv1.weight")
+            if w is not None and int(w.shape[1]) == in_ch:
+                use_film = True
         model = build_cvae(
-            in_channels=int(checkpoint.get("in_channels", 11)),
+            in_channels=in_ch,
             out_channels=int(checkpoint.get("out_channels", 11)),
-            latent_dim=int(checkpoint.get("latent_dim", 16)),
-            genre_dim=genre_dim,
+            latent_dim=latent_dim,
+            use_film=use_film,
+            genre_dim=genre_dim if use_film else 0,
         )
     else:
         inferred = _infer_in_channels(state)
@@ -281,7 +294,7 @@ def predict_patches(
     blocked_power_onsets: set[int] | frozenset[int] | None = None,
     section_role: str | None = None,
     stroke_groove: str | None = None,
-    lead_onset_peak: bool = False,
+    lead_onset_peak: bool = True,
     dur_vel_model: torch.nn.Module | None = None,
     genre: torch.Tensor | None = None,
 ) -> list[MidiPatch]:
@@ -300,7 +313,14 @@ def predict_patches(
 
     role = getattr(model, "role", None)
     in_ch = model_in_channels(model)
-    use_onset_peak = bool(lead_onset_peak) and guitar_only and hasattr(model, "onset_head")
+    # 山取りは lead 専用。backing は onset_head 未学習でも architecture に頭があるため誤適用しない。
+    is_lead = isinstance(role, str) and str(role).startswith("lead")
+    use_onset_peak = (
+        bool(lead_onset_peak)
+        and guitar_only
+        and is_lead
+        and hasattr(model, "onset_head")
+    )
 
     def _append_role_conds(tensor: torch.Tensor, *, patch_bar_index: int) -> torch.Tensor:
         if in_ch < 12:
@@ -412,6 +432,8 @@ def predict_patches(
                         pitch_max=GUITAR_PITCH_MAX,
                         dur_map=dur_map,
                         max_dur_ticks=int(DUR_HEAD_MAX_TICKS),
+                        peak_rel_floor=0.90,
+                        onset_floor=float(onset_th),
                     )
                 else:
                     output_chw = denormalize_pianoroll_inference(
@@ -430,8 +452,17 @@ def predict_patches(
                     output_chw = bass_masked
 
             # 伴奏の vel_head は未学習で ~0.5→MIDI64 になり Lead を埋める。
-            # 強弱マップは Lead（peak / dur_vel）だけ使う。
-            patch_velocity = vel_map if (use_onset_peak or dur_vel_model is not None) else None
+            # Lead 山取り: onset 自信→基準70±で強弱（dur_vel の vel は使わない。dur は dur_map）。
+            if use_onset_peak and onset_map is not None:
+                patch_velocity = lead_velocity_map_from_onset_confidence(
+                    output_chw,
+                    onset_map,
+                    category=GUITAR_CATEGORY,
+                )
+            elif dur_vel_model is not None:
+                patch_velocity = vel_map
+            else:
+                patch_velocity = None
             predicted.append(
                 MidiPatch(
                     tonal=output_chw.transpose(1, 2, 0),
@@ -509,6 +540,126 @@ def _append_scalar_map(tensor: torch.Tensor, value: float) -> torch.Tensor:
     b, _, h, w = tensor.shape
     cond = tensor.new_full((b, 1, h, w), float(value))
     return torch.cat([tensor, cond], dim=1)
+
+
+def _bass_event_tensor_to_patch(
+    event_chw: np.ndarray,
+    source_tonal: np.ndarray,
+    *,
+    bar_index: int,
+    onset_th: float = 0.35,
+) -> MidiPatch:
+    """(4,T,P) bass event → MidiPatch（BASS カテゴリの onset/sustain + velocity）。"""
+    from util.event_codec import decode_bass_tensor
+
+    notes = decode_bass_tensor(event_chw, onset_th=float(onset_th))
+    t_len, p_len = int(source_tonal.shape[1]), int(source_tonal.shape[2])
+    tonal = np.zeros_like(source_tonal)
+    vel = np.zeros((t_len, p_len), dtype=np.float32)
+    for n in notes:
+        t0 = int(np.clip(round(float(n.slot) + float(n.delta_t)), 0, t_len - 1))
+        pitch = int(np.clip(n.pitch, 0, p_len - 1))
+        dur = max(1, int(n.duration_ticks))
+        for d in range(dur):
+            tt = t0 + d
+            if tt >= t_len:
+                break
+            tonal[BASS_CATEGORY, tt, pitch] = 1 if d == 0 else 2
+        vel[t0, pitch] = float(np.clip(n.velocity, 0.0, 1.0))
+    return MidiPatch(
+        tonal=tonal.transpose(1, 2, 0),
+        drum=np.zeros_like(source_tonal[0], dtype=np.int32),
+        bar_index=bar_index,
+        velocity=vel,
+    )
+
+
+def predict_bass_patches(
+    model: torch.nn.Module,
+    patches: list[MidiPatch],
+    device: torch.device,
+    *,
+    input_mode: str = "downbeat_chord",
+    onset_th: float = 0.35,
+    bpm: float = 120.0,
+    genre: torch.Tensor | None = None,
+    temperature: float = 1.0,
+    seed: int | None = None,
+) -> list[MidiPatch]:
+    """bass 推論。out=4（bass_event）は decode_bass_tensor。旧 out=11 は pianoroll。"""
+    is_cvae = isinstance(model, (CVAEUNet, FiLMCVAEUNet))
+    in_ch = model_in_channels(model, default=12)
+    out_ch = int(getattr(model, "out_channels", 11) or 11)
+    if is_cvae and seed is not None:
+        torch.manual_seed(int(seed))
+    genre_b: torch.Tensor | None = None
+    if genre is not None:
+        genre_b = genre.to(device=device, dtype=torch.float32)
+        if genre_b.dim() == 1:
+            genre_b = genre_b.unsqueeze(0)
+
+    # 旧 pianoroll bass
+    if out_ch != BASS_EVENT_CHANNELS:
+        return predict_patches(
+            model,
+            patches,
+            device,
+            input_mode=input_mode,
+            guitar_only=False,
+            bass_only=True,
+            onset_th=onset_th,
+            bpm=float(bpm),
+            genre=genre_b.squeeze(0) if genre_b is not None else None,
+            temperature=temperature,
+            seed=seed,
+        )
+
+    from util.event_codec import bass_root_skeleton_from_chord_tonal
+
+    predicted: list[MidiPatch] = []
+    with torch.no_grad():
+        for i, patch in enumerate(patches):
+            if is_cvae and seed is not None:
+                torch.manual_seed(int(seed) + i * 997)
+            source_tonal = patch.tonal_chw
+            # 学習入力は root_skeleton_tonal（cat4・値1.0）。進行骨格から同形を作る。
+            # normalize(/2) は学習とずれるので event4 では掛けない。
+            if input_mode == "full":
+                model_input = source_tonal.astype(np.float32)
+            else:
+                model_input = bass_root_skeleton_from_chord_tonal(source_tonal)
+            tensor = torch.from_numpy(model_input).unsqueeze(0).to(device=device, dtype=torch.float32)
+            if tensor.shape[1] == 11:
+                tensor = _append_bpm_cond(tensor, bpm)
+            if tensor.shape[1] != in_ch:
+                raise ValueError(
+                    f"bass model expects {in_ch} input channels, got {tensor.shape[1]}"
+                )
+            if is_cvae:
+                sample_kw: dict = {"temperature": temperature}
+                if genre_b is not None and isinstance(model, FiLMCVAEUNet):
+                    sample_kw["genre"] = genre_b
+                logits = model.sample(tensor, **sample_kw)
+            else:
+                logits = model(tensor)
+            raw = logits.squeeze(0)
+            if raw.ndim == 2:
+                raw = raw.unsqueeze(0)
+            # onset=logits→sigmoid, delta/dur/vel=sigmoid（学習と同じ）
+            onset = torch.sigmoid(raw[BASS_ONSET_CH]).detach().cpu().numpy()
+            delta = torch.sigmoid(raw[BASS_DELTA_CH]).detach().cpu().numpy()
+            dur = torch.sigmoid(raw[BASS_DUR_CH]).detach().cpu().numpy()
+            vel = torch.sigmoid(raw[BASS_VEL_CH]).detach().cpu().numpy()
+            event_chw = np.stack([onset, delta, dur, vel], axis=0)
+            predicted.append(
+                _bass_event_tensor_to_patch(
+                    event_chw,
+                    source_tonal,
+                    bar_index=patch.bar_index,
+                    onset_th=float(onset_th),
+                )
+            )
+    return predicted
 
 
 def predict_drum_patches(
@@ -599,7 +750,7 @@ def predict_drum_patches(
 
             n_out = int(raw.shape[0])
             if n_out >= 24:
-                # kit24 → 1 ドラムロール
+                # kit24 → 1 ドラムロール（山取り。onset_th は山の下限のみ）
                 kit = torch.sigmoid(raw[:24]).detach().cpu().numpy()
                 predicted.append(
                     _drum_kit24_tensor_to_patch(

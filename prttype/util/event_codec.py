@@ -157,26 +157,74 @@ def encode_drum_kit24(
     return out, n_hits
 
 
+# kit24 ch → 小節あたり上限（旧 event の密度制約に合わせる）
+_KIT24_MAX_HITS_PER_BAR: dict[int, int] = {
+    0: 4,
+    1: 4,  # kick
+    2: 4,
+    3: 4,
+    4: 4,
+    5: 4,  # stick / snare / clap
+    6: 2,
+    8: 2,
+    10: 2,
+    12: 2,
+    13: 2,
+    15: 2,  # toms
+    7: 8,
+    9: 8,  # closed / pedal HH
+    11: 4,  # open HH
+    14: 2,
+    20: 2,
+    22: 2,  # crash / splash
+    16: 4,
+    18: 2,
+    23: 4,  # ride / bell
+    17: 2,
+    19: 4,
+    21: 2,  # chinese / tamb / cowbell
+}
+
+
 def kit24_to_drum_roll(
     kit: np.ndarray,
     *,
-    onset_th: float = 0.35,
+    onset_th: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """(24,T,W) → (T,128) drum grid + velocity。1 ドラムロール用。"""
+    """(24,T,W) → (T,128) drum grid + velocity。1 ドラムロール用。
+
+    時間方向の局所最大のみ残し、小節あたり本数で切る（絶対閾値デコードはしない）。
+    onset_th>0 のときは山のスコア下限としてだけ使う。
+    """
     arr = np.asarray(kit, dtype=np.float32)
     if arr.ndim == 2:
         arr = arr[:, :, np.newaxis]
     n_ch, t_len, _ = arr.shape
     drum = np.zeros((t_len, 128), dtype=np.int32)
     vel = np.zeros((t_len, 128), dtype=np.float32)
+    th = float(onset_th)
     for ch in range(min(n_ch, N_DRUM_KIT)):
         pitch = int(DRUM_KIT_24_PITCHES[ch])
-        # チャンネル内の max（幅方向）
         score = arr[ch].max(axis=-1)
-        for s in range(t_len):
-            v = float(score[s])
-            if v < float(onset_th):
+        peaks = _local_max_mask(score)
+        max_per_bar = int(_KIT24_MAX_HITS_PER_BAR.get(ch, 4))
+        keep = np.zeros(t_len, dtype=bool)
+        for bar0 in range(0, t_len, SLOTS_PER_BAR):
+            bar1 = min(t_len, bar0 + SLOTS_PER_BAR)
+            idx = np.where(peaks[bar0:bar1])[0] + bar0
+            if idx.size == 0:
                 continue
+            if th > 0.0:
+                idx = idx[score[idx] >= th]
+            if idx.size == 0:
+                continue
+            if idx.size > max_per_bar:
+                order = np.argsort(score[idx])[::-1][:max_per_bar]
+                idx = idx[order]
+            keep[idx] = True
+        for s in np.where(keep)[0]:
+            s = int(s)
+            v = float(score[s])
             drum[s, pitch] = 1
             vel[s, pitch] = v
     return drum, vel
@@ -348,6 +396,56 @@ def encode_bass_notes(
         out[BASS_DUR_CH, s, p] = float(n.duration_ticks) / float(BASS_DUR_MAX_TICKS)
         out[BASS_VEL_CH, s, p] = float(n.velocity)
     return out
+
+
+def root_skeleton_tonal(notes_enc: np.ndarray) -> np.ndarray:
+    """target onset から拍頭ルート骨格（cat4=bass）を作る。学習入力と同形。"""
+    tonal = np.zeros((11, PATCH_SLOTS, 128), dtype=np.float32)
+    cat = 4  # bass category (GM 32–39 → //8)
+    onset = np.asarray(notes_enc, dtype=np.float32)[BASS_ONSET_CH]
+    for s in range(0, PATCH_SLOTS, 4):
+        window = onset[s : s + 4]
+        if not window.any():
+            continue
+        flat = np.argwhere(window > 0.5)
+        if len(flat) == 0:
+            continue
+        p = int(flat[0][1])
+        tonal[cat, s, p] = 1.0
+    return tonal
+
+
+def _fold_bass_pitch(pitch: int) -> int:
+    p = int(pitch)
+    while p < BASS_PITCH_MIN:
+        p += 12
+    while p > BASS_PITCH_MAX:
+        p -= 12
+    return int(np.clip(p, BASS_PITCH_MIN, BASS_PITCH_MAX))
+
+
+def bass_root_skeleton_from_chord_tonal(tonal_chw: np.ndarray) -> np.ndarray:
+    """進行骨格 tonal から学習と同形の bass cat4 拍頭ルート骨格を作る。
+
+    各小節の最低音をベース音域へ移し、拍頭（4slot）に置く。
+    """
+    arr = np.asarray(tonal_chw, dtype=np.float32)
+    if arr.ndim != 3:
+        raise ValueError(f"expected (C,T,P), got {arr.shape}")
+    t_len = int(arr.shape[1])
+    active = arr.max(axis=0)
+    tonal = np.zeros((11, t_len, 128), dtype=np.float32)
+    cat = 4
+    for bar_start in range(0, t_len, SLOTS_PER_BAR):
+        bar_end = min(bar_start + SLOTS_PER_BAR, t_len)
+        window = active[bar_start:bar_end]
+        if not (window > 0).any():
+            continue
+        flat = np.argwhere(window > 0)
+        p = _fold_bass_pitch(int(flat[0][1]))
+        for s in range(bar_start, bar_end, 4):
+            tonal[cat, s, p] = 1.0
+    return tonal
 
 
 def decode_bass_tensor(
