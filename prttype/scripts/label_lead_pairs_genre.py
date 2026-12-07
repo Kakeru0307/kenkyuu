@@ -1,16 +1,21 @@
-"""_keep_midi（ST keep 19417）に midigas でジャンルラベルを付与する。
+"""MIDI に midigas でジャンルラベルを付与する。
 
 出力:
-  1. lead_genre_map.json  … {song_tag: {genre, scores}} （zip 学習用の別マップ）
+  1. lead_genre_map.json  … {song_tag: {genre, scores}} （追記・再開可）
   2. pairs input 各 bar に barXXXX_genre.npy（展開済み pairs があれば）
 
 MUSIC_AXES = ("rock","jazz","electronic","classical","energy","ballad")
 midigas primary (23ジャンル) → 6次元スコアに変換。
+
+pairs 命名対応:
+  stab_{tag}_{wi} / gaps_{tag}_{wi} / gset_{tag}_{wi}
+  gsvel_{vel}_{stem}_{wi}  （GuitarSet MIDI stem と照合）
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -54,6 +59,10 @@ MIDIGAS_TO_AXIS: dict[str, str | None] = {
 N_AXES = len(MUSIC_AXES)
 AXIS_IDX = {a: i for i, a in enumerate(MUSIC_AXES)}
 
+_WIN_RE = re.compile(r"^(?P<body>.+)_(?P<wi>\d{2})$")
+_GSVEL_RE = re.compile(r"^gsvel_(?P<vel>\d+)_(?P<stem>.+)_(?P<wi>\d{2})$")
+_GUITARSET_STEM_RE = re.compile(r"^GuitarSet\s*-\s*(.+)$", re.IGNORECASE)
+
 
 def genre_to_scores(genre_name: str) -> dict[str, float]:
     scores = {a: 0.0 for a in MUSIC_AXES}
@@ -76,7 +85,69 @@ def tag_from_path(midi_path: Path, midi_root: Path) -> str:
     return str(rel.with_suffix("")).replace("\\", "_").replace("/", "_")[:80]
 
 
-def find_song_dirs(pairs_input_dir: Path, tag: str) -> list[Path]:
+def lookup_keys_for_midi(tag: str, midi_path: Path | None = None) -> list[str]:
+    """MIDI tag → pairs 索引キー候補（stab/gaps の tag、gsvel の stem など）。"""
+    keys: list[str] = [tag]
+    stem = midi_path.stem if midi_path is not None else tag
+    for text in (tag, stem):
+        m = _GUITARSET_STEM_RE.match(text)
+        if m:
+            keys.append(m.group(1).strip())
+    out: list[str] = []
+    seen: set[str] = set()
+    for k in keys:
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def build_pairs_index(pairs_input_dir: Path) -> dict[str, list[Path]]:
+    """song dir を1回走査して tag/stem → dirs の索引を作る。"""
+    index: dict[str, list[Path]] = {}
+    if not pairs_input_dir.is_dir():
+        return index
+    n = 0
+    for d in pairs_input_dir.iterdir():
+        if not d.is_dir():
+            continue
+        n += 1
+        name = d.name
+        keys: list[str] = []
+        m = _GSVEL_RE.match(name)
+        if m:
+            keys.append(m.group("stem"))
+        else:
+            for pref in ("stab_", "gaps_", "gset_"):
+                if name.startswith(pref):
+                    m2 = _WIN_RE.match(name[len(pref) :])
+                    if m2:
+                        keys.append(m2.group("body"))
+                    break
+        for k in keys:
+            index.setdefault(k, []).append(d)
+        if n % 50000 == 0:
+            print(f"[index] scanned {n} ...", flush=True)
+    print(f"[index] song_dirs={n} keys={len(index)}", flush=True)
+    return index
+
+
+def find_song_dirs(
+    pairs_input_dir: Path,
+    tag: str,
+    *,
+    index: dict[str, list[Path]] | None = None,
+    midi_path: Path | None = None,
+) -> list[Path]:
+    if index is not None:
+        seen: set[Path] = set()
+        out: list[Path] = []
+        for key in lookup_keys_for_midi(tag, midi_path):
+            for d in index.get(key, []):
+                if d not in seen:
+                    seen.add(d)
+                    out.append(d)
+        return out
     if not pairs_input_dir.is_dir():
         return []
     prefix = f"stab_{tag}_"
@@ -145,6 +216,11 @@ def main() -> None:
         midi_files = midi_files[: args.max_files]
     print(f"[midigas] MIDI {len(midi_files)} 件を処理  midi_dir={args.midi_dir}", flush=True)
 
+    pairs_index: dict[str, list[Path]] | None = None
+    if not args.skip_pairs_npy:
+        print("[index] building pairs lookup ...", flush=True)
+        pairs_index = build_pairs_index(args.pairs_input)
+
     genre_map: dict[str, dict] = {}
     if args.out_json.exists():
         try:
@@ -203,7 +279,12 @@ def main() -> None:
         genre_vec = np.array([float(scores.get(a, 0.0)) for a in MUSIC_AXES], dtype=np.float32)
 
         if not args.skip_pairs_npy:
-            song_dirs = find_song_dirs(args.pairs_input, tag)
+            song_dirs = find_song_dirs(
+                args.pairs_input,
+                tag,
+                index=pairs_index,
+                midi_path=midi_path,
+            )
             if not song_dirs:
                 skipped_pairs += 1
             else:

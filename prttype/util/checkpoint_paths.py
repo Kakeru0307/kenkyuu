@@ -46,6 +46,16 @@ def resolve_part_checkpoint(
         keep_chorder = root / "lead_keep_chorder_cvae_last.pt"
         if keep_chorder.is_file():
             return keep_chorder
+    # 本線 drum は kit24（genre付き）を正とする
+    if role == "drum":
+        drum_kit = root / "drum_kit_cvae_last.pt"
+        if drum_kit.is_file():
+            return drum_kit
+    # 本線 bass は event4 + genre(10) を正とする
+    if role == "bass":
+        bass_event = root / "bass_event_cvae_last.pt"
+        if bass_event.is_file():
+            return bass_event
     cvae_path = root / part_ckpt_name(role, cvae=True)
     unet_path = root / part_ckpt_name(role, cvae=False)
     legacy = root / "unet_last.pt"
